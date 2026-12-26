@@ -1,0 +1,40 @@
+# K60 ColorOS Fix (Redmi K60 / mondrian / SM8475) system.prop
+# Pure systemless resetprop; zero modification to /system, /vendor, /odm, or boot partitions.
+
+# 1. MiuiCamera 64MP YUV bypass privapp whitelist
+persist.vendor.camera.privapp.list=com.android.camera
+
+# 2. Keep native Skia (OpenGL) HWUI pipeline (API-31 Adreno 730 vendor driver):
+#    Global skiavk breaks Douyin TextureView UBWC frames (qdgralloc -22) & causes GPU missed-frame regressions.
+
+# 3. Preserve full ART AOT speed compilation (stop 7-day inactive downgrade back to verify)
+pm.dexopt.downgrade_after_inactive_days=3650
+pm.dexopt.bg-dexopt=speed
+pm.dexopt.install-bulk=speed
+
+# 4. Enable USAP (Unspecialized App Process Pool) for faster cold app launches (skips fork overhead)
+dalvik.vm.usap_pool_enabled=true
+sys.usap.enable=true
+dalvik.vm.usap_pool_size_max=3
+dalvik.vm.usap_pool_size_min=1
+dalvik.vm.usap_refill_threshold=1
+
+# 5. Disable ColorOS display tracing overhead on SurfaceFlinger hot path
+debug.sf.oplus_display_trace.enable=0
+
+# 6. Optional Thermal Unlock (disabled by default for safety; uncomment ONLY if using an external cooler + REMOVE_SYS_THERMAL=1 in config.sh)
+#    All kernel hardware thermal zones (CPU/GPU 110-125C, PMIC 90-95C, BCL, JEITA) remain 100% intact.
+# persist.sys.horae.enable=0
+# ro.vendor.display.hwc_thermal_dimming=false
+# ro.vendor.fps.switch.thermal=false
+# ro.vendor.thermal.dimming.enable=false
+
+# 7. Keep SystemUI Skia Glyph Cache, GPU Textures & APK/TTF page cache warm across unlock/shade close
+#    (Natively honored by OplusSysUiSchedMgr; prevents 99.7% Glyph/Texture wipe on "keyguard gone" & "notificationshade gone")
+persist.systemui.trim.memory.value=-1
+persist.systemui.trim.cache.value=-1
+persist.systemui.unlock.clean.max.count=0
+
+# 8. Limit BlurService to 1 active capture window (NotificationShade priority 0 > Volume 1 > Launcher 2)
+#    Eliminates duplicate VRI-Launcher BlurShot multi-window epoch captures while Control/Notification Center is open.
+persist.sys.oplus.blur.max_active_windows=1

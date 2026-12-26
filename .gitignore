@@ -1,0 +1,15 @@
+# Build outputs & release artifacts
+lsposed-module/build/
+release_dist/
+*.zip
+*.apk
+
+# Local secrets / personal keys
+*.keystore
+*.jks
+adb_whitelist.pub
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+*.log

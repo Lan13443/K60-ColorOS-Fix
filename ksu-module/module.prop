@@ -1,0 +1,6 @@
+id=k60_coloros17_aio
+name=K60 ColorOS Fix
+version=v3.5
+versionCode=350
+author=Lan1344
+description=K60 ColorOS Fix (Redmi K60 / mondrian / SM8475) for ColorOS 17.0.1: SM8475 efficiency-calibrated CPU/WALT/CoreCtl/GPU/Bus scheduler, zero-fork Post-Unlock Shield & BlurShot storm mitigation, zero-flash Panoramic AOD (120Hz/brightness-cliff/0x39-NOLP fix), HybridSwap zero-swap UI guard, USAP + TCP BBR + UFS mq-deadline + 16GB VM tuning, MiuiCamera 64MP/LiveShot/Redmi K60 watermark, and bundled K60ColorOSFix v1.10 LSPosed APK (optional thermal unlock in config.sh).
