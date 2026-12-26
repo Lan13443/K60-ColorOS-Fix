@@ -140,3 +140,4 @@ su -c "cmd package compile -m speed -f com.android.systemui com.android.launcher
 ## 许可证
 
 MIT License — Author: **Lan1344** ([GitHub @Lan13443](https://github.com/Lan13443))
+由Gemini Neon + Antigravity协助开发
