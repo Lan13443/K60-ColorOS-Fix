@@ -12,12 +12,10 @@ pm.dexopt.downgrade_after_inactive_days=3650
 pm.dexopt.bg-dexopt=speed
 pm.dexopt.install-bulk=speed
 
-# 4. Enable USAP (Unspecialized App Process Pool) for faster cold app launches (skips fork overhead)
-dalvik.vm.usap_pool_enabled=true
-sys.usap.enable=true
-dalvik.vm.usap_pool_size_max=3
-dalvik.vm.usap_pool_size_min=1
-dalvik.vm.usap_refill_threshold=1
+# 4. Keep USAP disabled (stock ColorOS 17 behavior):
+#    USAP pre-fork pool causes AppZygote/ZygoteProcess socket deadlocks & recents black-screen stalls under Android 17 + Zygisk Next.
+dalvik.vm.usap_pool_enabled=false
+sys.usap.enable=false
 
 # 5. Disable ColorOS display tracing overhead on SurfaceFlinger hot path
 debug.sf.oplus_display_trace.enable=0
@@ -38,3 +36,7 @@ persist.systemui.unlock.clean.max.count=0
 # 8. Limit BlurService to 1 active capture window (NotificationShade priority 0 > Volume 1 > Launcher 2)
 #    Eliminates duplicate VRI-Launcher BlurShot multi-window epoch captures while Control/Notification Center is open.
 persist.sys.oplus.blur.max_active_windows=1
+
+# 9. Optional Early-Boot Qualcomm USB ADB Config (uncomment if you always want clean adb on boot; daemon.sh also auto-syncs whenever USB debugging is ON)
+# persist.vendor.usb.config=adb
+# persist.sys.usb.config=adb

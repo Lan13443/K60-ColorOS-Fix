@@ -13,13 +13,17 @@ import android.hardware.SensorManager;
 import android.hardware.camera2.CameraManager;
 import android.hardware.camera2.CaptureResult;
 import android.hardware.camera2.TotalCaptureResult;
+import android.media.AudioAttributes;
+import android.media.AudioManager;
 import android.media.Image;
+import android.media.VolumeShaper;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.Message;
 import android.os.SystemClock;
 import android.util.Log;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewTreeObserver;
 
@@ -111,13 +115,22 @@ public final class MainHook implements IXposedHookLoadPackage {
     private static final AtomicBoolean sUnlockGcFirstHit = new AtomicBoolean(false);
     private static final AtomicBoolean sBouncerGcFirstHit = new AtomicBoolean(false);
 
-    // SystemUI Post-Unlock & Panel-Expand BlurShot Storm Guard (com.android.systemui, v1.10)
+    // SystemUI Post-Unlock, Panel-Expand, FluidCloud & Music/AOD BlurShot Storm Guard (com.android.systemui, v1.10-v1.13)
     private static final long POST_UNLOCK_STATIC_BLUR_MS = 3000L;
     private static final AtomicLong sLastUnlockUptimeMs = new AtomicLong(0L);
+    private static final AtomicLong sStaticBlurUntilMs = new AtomicLong(0L);
+    private static final AtomicLong sShadeMotionUntilMs = new AtomicLong(0L);
     private static final AtomicLong sBlurRestoreGen = new AtomicLong(0L);
     private static final AtomicBoolean sShadeBlurResumed = new AtomicBoolean(false);
+    private static final AtomicBoolean sInPanoramicAodUi = new AtomicBoolean(false);
+    private static volatile boolean sVolumeBlurActive = false;
+    private static volatile Context sBlurAppContext = null;
+    private static volatile Class<?> sBlurClass = null;
     private static final AtomicBoolean sBlurGuardFirstHit = new AtomicBoolean(false);
     private static final AtomicBoolean sBlurClampFirstHit = new AtomicBoolean(false);
+    private static final AtomicBoolean sAodMusicBlurFirstHit = new AtomicBoolean(false);
+    private static final AtomicBoolean sProactiveStaticFirstHit = new AtomicBoolean(false);
+    private static final AtomicBoolean sFluidCloudDeferFirstHit = new AtomicBoolean(false);
     private static final ThreadLocal<Boolean> sInSetPlatformBlurMode = new ThreadLocal<Boolean>() {
         @Override
         protected Boolean initialValue() {
@@ -137,6 +150,32 @@ public final class MainHook implements IXposedHookLoadPackage {
         }
     };
 
+    // SystemUI Music Lockscreen 120Hz & BackdropBlurView coalescer state (com.android.systemui, v1.11)
+    private static final AtomicBoolean sFpsGuardFirstHit = new AtomicBoolean(false);
+    private static final AtomicBoolean sBackdropCoalesceFirstHit = new AtomicBoolean(false);
+    private static final ThreadLocal<Boolean> sInDeferredBackdropBlur = new ThreadLocal<Boolean>() {
+        @Override
+        protected Boolean initialValue() {
+            return Boolean.FALSE;
+        }
+    };
+    private static final WeakHashMap<View, Long> sLastBackdropBlurMs = new WeakHashMap<View, Long>();
+    private static final WeakHashMap<View, RenderEffect> sLatestBackdropEffect = new WeakHashMap<View, RenderEffect>();
+    private static final WeakHashMap<View, Runnable> sPendingBackdropBlur = new WeakHashMap<View, Runnable>();
+
+    // Crisp Music + Notification Audio Ducking state (system_server, v1.11)
+    private static final int CRISP_NOTIF_DUCK_RAMP_MS = 220;
+    private static final float CRISP_NOTIF_DUCK_LEVEL = 0.05f; // -26 dB crisp duck vs stock 0.20f (-14 dB)
+    private static volatile VolumeShaper.Configuration sCrispNotifDuckConfig = null;
+    private static final AtomicBoolean sNotifDuckFirstHit = new AtomicBoolean(false);
+    private static final AtomicBoolean sNotifRampFirstHit = new AtomicBoolean(false);
+    private static final ThreadLocal<Boolean> sInNotifDuckOverMedia = new ThreadLocal<Boolean>() {
+        @Override
+        protected Boolean initialValue() {
+            return Boolean.FALSE;
+        }
+    };
+
     private static Handler getSysUiMainHandler() {
         Handler h = sSysUiMainHandler;
         if (h == null) {
@@ -149,6 +188,103 @@ public final class MainHook implements IXposedHookLoadPackage {
         return h;
     }
 
+    private static void extendShadeMotionWindow(long durationMs) {
+        long target = SystemClock.uptimeMillis() + durationMs;
+        while (true) {
+            long cur = sShadeMotionUntilMs.get();
+            if (cur >= target) {
+                return;
+            }
+            if (sShadeMotionUntilMs.compareAndSet(cur, target)) {
+                return;
+            }
+        }
+    }
+
+    private static void extendStaticBlurWindow(long durationMs) {
+        long target = SystemClock.uptimeMillis() + durationMs;
+        while (true) {
+            long cur = sStaticBlurUntilMs.get();
+            if (cur >= target) {
+                return;
+            }
+            if (sStaticBlurUntilMs.compareAndSet(cur, target)) {
+                return;
+            }
+        }
+    }
+
+    private static void proactiveStaticBlurIfNeeded(long durationMs, String reason) {
+        long now = SystemClock.uptimeMillis();
+        if (now + 250L < sStaticBlurUntilMs.get()) {
+            extendStaticBlurWindow(durationMs);
+            return;
+        }
+        proactiveStaticBlur(durationMs, reason);
+    }
+
+    private static void captureBlurContextFromManager(Object pbmObj) {
+        if (sBlurAppContext != null || pbmObj == null) {
+            return;
+        }
+        try {
+            Object ctx = XposedHelpers.getObjectField(pbmObj, "context");
+            if (ctx instanceof Context) {
+                Context app = ((Context) ctx).getApplicationContext();
+                sBlurAppContext = (app != null) ? app : (Context) ctx;
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void proactiveStaticBlur(long durationMs, String reason) {
+        extendStaticBlurWindow(durationMs);
+        if (sVolumeBlurActive) {
+            return;
+        }
+        final Class<?> blurCls = sBlurClass;
+        final Context appCtx = sBlurAppContext;
+        if (blurCls == null || appCtx == null) {
+            return;
+        }
+        final long gen = sBlurRestoreGen.incrementAndGet();
+        sReenteringBlurFreq.set(Boolean.TRUE);
+        try {
+            XposedHelpers.callStaticMethod(blurCls, "setBlurFrequency", appCtx, -1);
+            if (sProactiveStaticFirstHit.compareAndSet(false, true)) {
+                Log.i(TAG, "BlurStormGuard active: proactive STATIC (-1) on " + reason
+                        + " (" + durationMs + "ms)");
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            sReenteringBlurFreq.set(Boolean.FALSE);
+        }
+        final Handler h = getSysUiMainHandler();
+        if (h != null) {
+            h.postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    if (sBlurRestoreGen.get() != gen || !sShadeBlurResumed.get()
+                            || sInPanoramicAodUi.get() || sVolumeBlurActive) {
+                        return;
+                    }
+                    long rem = sStaticBlurUntilMs.get() - SystemClock.uptimeMillis();
+                    if (rem > 20L) {
+                        h.postDelayed(this, rem + 80L);
+                        return;
+                    }
+                    sReenteringBlurFreq.set(Boolean.TRUE);
+                    try {
+                        XposedHelpers.callStaticMethod(blurCls, "setBlurFrequency", appCtx, 4);
+                    } catch (Throwable ignored) {
+                    } finally {
+                        sReenteringBlurFreq.set(Boolean.FALSE);
+                    }
+                }
+            }, durationMs + 100L);
+        }
+    }
+
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
         if (lpparam == null || lpparam.packageName == null) {
@@ -158,12 +294,14 @@ public final class MainHook implements IXposedHookLoadPackage {
             hookSystemServer(lpparam.classLoader);
             hookSystemServerBootSpeedup(lpparam.classLoader);
             hookPanoramicAodSmoothness(lpparam.classLoader);
+            hookAudioNotificationDuckClarity(lpparam.classLoader);
         } else if ("com.android.camera".equals(lpparam.packageName)) {
             hookMiuiCamera(lpparam.classLoader);
         } else if ("com.android.systemui".equals(lpparam.packageName)) {
             hookSystemUiAodSmoothness(lpparam.classLoader);
             hookSystemUiUnlockCacheGuard(lpparam.classLoader);
             hookSystemUiBlurStormGuard(lpparam.classLoader);
+            hookSystemUiMusicSmoothness(lpparam.classLoader);
         }
     }
 
@@ -1805,6 +1943,9 @@ public final class MainHook implements IXposedHookLoadPackage {
                         Object arg0 = (param.args != null && param.args.length > 0) ? param.args[0] : null;
                         if ("keyguard gone".equals(arg0)) {
                             sLastUnlockUptimeMs.set(SystemClock.uptimeMillis());
+                            sInPanoramicAodUi.set(false);
+                            extendShadeMotionWindow(1500L);
+                            proactiveStaticBlurIfNeeded(1500L, "keyguardGone");
                         }
                         if ("keyguard gone".equals(arg0) || "notificationshade gone".equals(arg0)) {
                             if (sSchedTrimFirstHit.compareAndSet(false, true)) {
@@ -1922,6 +2063,9 @@ public final class MainHook implements IXposedHookLoadPackage {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
                         sLastUnlockUptimeMs.set(SystemClock.uptimeMillis());
+                        sInPanoramicAodUi.set(false);
+                        extendShadeMotionWindow(1500L);
+                        proactiveStaticBlurIfNeeded(1500L, "unlockAnimStart");
                     }
                 });
                 hooked++;
@@ -1930,7 +2074,7 @@ public final class MainHook implements IXposedHookLoadPackage {
             Log.w(TAG, "BlurStormGuard: onUnlockAnimationStarted hook skipped: " + t.getMessage());
         }
 
-        // 2. Track PlatformBlurManagerImpl.setPlatformBlurMode + resumeBlur/pauseBlur lifecycle
+        // 2. Track PlatformBlurManagerImpl lifecycle, context & volumeBlurActive state
         try {
             Class<?> pbmCls = XposedHelpers.findClassIfExists(
                     "com.oplus.systemui.panelanimation.platformblur.PlatformBlurManagerImpl", cl);
@@ -1940,6 +2084,7 @@ public final class MainHook implements IXposedHookLoadPackage {
                 XposedHelpers.findAndHookMethod(pbmCls, "setPlatformBlurMode", modeCls, new XC_MethodHook() {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
+                        captureBlurContextFromManager(param.thisObject);
                         boolean vol = false;
                         try {
                             if (param.thisObject != null) {
@@ -1947,6 +2092,7 @@ public final class MainHook implements IXposedHookLoadPackage {
                             }
                         } catch (Throwable ignored) {
                         }
+                        sVolumeBlurActive = vol;
                         sCurVolumeBlurActive.set(Boolean.valueOf(vol));
                         sInSetPlatformBlurMode.set(Boolean.TRUE);
                     }
@@ -1957,15 +2103,75 @@ public final class MainHook implements IXposedHookLoadPackage {
                         sCurVolumeBlurActive.set(Boolean.FALSE);
                     }
                 });
+                hookOptional(pbmCls, "setVolumeBlurActive", boolean.class, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        captureBlurContextFromManager(param.thisObject);
+                        if (param.args != null && param.args.length > 0 && param.args[0] instanceof Boolean) {
+                            sVolumeBlurActive = ((Boolean) param.args[0]).booleanValue();
+                        }
+                    }
+                });
+                hookOptional(pbmCls, "updatePlatformBlurState", String.class, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        captureBlurContextFromManager(param.thisObject);
+                    }
+                });
+                hookOptional(pbmCls, "updateMotionFrequency", boolean.class, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        captureBlurContextFromManager(param.thisObject);
+                        boolean boost = (param.args != null && param.args.length > 0 && param.args[0] instanceof Boolean)
+                                && ((Boolean) param.args[0]).booleanValue();
+                        if (!boost) {
+                            return;
+                        }
+                        boolean vol = sVolumeBlurActive;
+                        try {
+                            if (!vol && param.thisObject != null) {
+                                vol = XposedHelpers.getBooleanField(param.thisObject, "volumeBlurActive");
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                        if (vol) {
+                            return;
+                        }
+                        extendShadeMotionWindow(600L);
+                        proactiveStaticBlurIfNeeded(550L, "shadeExpandBoost");
+                    }
+                });
                 XposedHelpers.findAndHookMethod(pbmCls, "resumeBlur", String.class, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        captureBlurContextFromManager(param.thisObject);
+                        Object arg0 = (param.args != null && param.args.length > 0) ? param.args[0] : null;
+                        if (arg0 instanceof String) {
+                            String reason = (String) arg0;
+                            if (reason.contains("onPanoramicAodState.isAod(true")) {
+                                sInPanoramicAodUi.set(true);
+                                proactiveStaticBlur(1800L, "resumeBlur.isAodTrue");
+                            } else if (reason.contains("onPanoramicAodState.isAod(false")) {
+                                sInPanoramicAodUi.set(false);
+                                proactiveStaticBlur(1200L, "resumeBlur.isAodFalse");
+                            } else if (reason.contains("Panoramic")) {
+                                proactiveStaticBlur(1500L, "resumeBlur.panoramic");
+                            }
+                        }
+                    }
+
                     @Override
                     protected void afterHookedMethod(MethodHookParam param) {
                         sShadeBlurResumed.set(true);
+                        if (sInPanoramicAodUi.get() || SystemClock.uptimeMillis() < sStaticBlurUntilMs.get()) {
+                            proactiveStaticBlur(1200L, "resumeBlur.enforceStatic");
+                        }
                     }
                 });
                 XposedHelpers.findAndHookMethod(pbmCls, "pauseBlur", String.class, boolean.class, new XC_MethodHook() {
                     @Override
                     protected void afterHookedMethod(MethodHookParam param) {
+                        captureBlurContextFromManager(param.thisObject);
                         sShadeBlurResumed.set(false);
                         sBlurRestoreGen.incrementAndGet();
                     }
@@ -1976,13 +2182,107 @@ public final class MainHook implements IXposedHookLoadPackage {
             Log.w(TAG, "BlurStormGuard: PlatformBlurManagerImpl hook skipped: " + t.getMessage());
         }
 
-        // 3. Intercept Blur.setBlurFrequency(Context, int) for shade calls only
+        // 2a. Proactive STATIC (-1) at t=0ms of Panoramic AOD sleep & wake via SmoothTransitionController (v1.12)
+        //     Fires ~155ms BEFORE setPlatformBlurMode & even when blur is ALREADY running in MOTION(4) on Music Lockscreen!
+        try {
+            Class<?> smtCls = XposedHelpers.findClassIfExists(
+                    "com.oplus.systemui.aod.display.SmoothTransitionController", cl);
+            if (smtCls != null) {
+                int smtHooked = 0;
+                if (hookOptional(smtCls, "prepareSmtWhileGoingToSleepEarly", new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        sInPanoramicAodUi.set(true);
+                        proactiveStaticBlur(1800L, "prepareSmtSleepEarly");
+                    }
+                })) smtHooked++;
+                if (hookOptional(smtCls, "updatePanoramicAodUiState", boolean.class, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        boolean isAod = (param.args != null && param.args.length > 0 && param.args[0] instanceof Boolean)
+                                && ((Boolean) param.args[0]).booleanValue();
+                        if (isAod) {
+                            sInPanoramicAodUi.set(true);
+                            proactiveStaticBlur(1800L, "updatePanoramicAodUi(true)");
+                        } else {
+                            sInPanoramicAodUi.set(false);
+                            proactiveStaticBlur(1200L, "updatePanoramicAodUi(false)");
+                        }
+                    }
+                })) smtHooked++;
+                if (hookOptional(smtCls, "notifyStartedWakingUpUiStateOfSmoothTransition", boolean.class, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        sInPanoramicAodUi.set(false);
+                        proactiveStaticBlur(1200L, "notifyStartedWakingUp");
+                    }
+                })) smtHooked++;
+                if (smtHooked > 0) {
+                    hooked++;
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "BlurStormGuard: SmoothTransitionController hook skipped: " + t.getMessage());
+        }
+
+        // 2b. Track Music Lockscreen -> Panoramic AOD & Music Clock / Immersive transitions (v1.11-v1.12)
+        try {
+            Class<?> immCls = XposedHelpers.findClassIfExists(
+                    "com.oplus.systemui.keyguard.watcher.OplusKgdImmersiveController", cl);
+            if (immCls != null) {
+                XC_MethodHook markMusicTransition = new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        proactiveStaticBlur(1400L, "OplusKgdImmersive." + param.method.getName());
+                    }
+                };
+                int immHooked = 0;
+                if (hookOptional(immCls, "enterMusicImmersiveLockScreenWallpaper", boolean.class, markMusicTransition)) immHooked++;
+                if (hookOptional(immCls, "enterMusicImmersiveOnLock", boolean.class, markMusicTransition)) immHooked++;
+                if (hookOptional(immCls, "attachMusicImmersiveOnLockSurface", boolean.class, markMusicTransition)) immHooked++;
+                if (hookOptional(immCls, "exitImmersiveLockScreenWallpaper", markMusicTransition)) immHooked++;
+                if (hookOptional(immCls, "finishMusicImmersiveExit", markMusicTransition)) immHooked++;
+                if (hookOptional(immCls, "immersiveAnimateTo", float.class, float.class, boolean.class, markMusicTransition)) immHooked++;
+                if (hookOptional(immCls, "requestExitImmersiveState", String.class, int.class, markMusicTransition)) immHooked++;
+                if (hookOptional(immCls, "access$setMusicBlackMaskRatio", immCls, float.class, markMusicTransition)) immHooked++;
+                if (immHooked > 0) {
+                    hooked++;
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "BlurStormGuard: OplusKgdImmersiveController hook skipped: " + t.getMessage());
+        }
+
+        try {
+            Class<?> mediaAnimCls = XposedHelpers.findClassIfExists(
+                    "com.android.systemui.animation.OplusMediaPanelAnimator", cl);
+            Class<?> animValCls = XposedHelpers.findClassIfExists(
+                    "com.android.systemui.animation.OplusMediaPanelAnimator$MediaAnimValue", cl);
+            if (mediaAnimCls != null && animValCls != null) {
+                XposedHelpers.findAndHookMethod(mediaAnimCls, "prepareExpand", boolean.class, animValCls, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        proactiveStaticBlur(1000L, "OplusMediaPanelAnimator.prepareExpand");
+                    }
+                });
+                hooked++;
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "BlurStormGuard: OplusMediaPanelAnimator hook skipped: " + t.getMessage());
+        }
+
+        // 3. Intercept Blur.setBlurFrequency(Context, int) for shade & Music/AOD transition calls
         try {
             final Class<?> blurCls = XposedHelpers.findClassIfExists("com.oplus.posteffect.Blur", cl);
             if (blurCls != null) {
+                sBlurClass = blurCls;
                 XposedHelpers.findAndHookMethod(blurCls, "setBlurFrequency", Context.class, int.class, new XC_MethodHook() {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
+                        if (param.args != null && param.args.length >= 1 && param.args[0] instanceof Context && sBlurAppContext == null) {
+                            Context app = ((Context) param.args[0]).getApplicationContext();
+                            sBlurAppContext = (app != null) ? app : (Context) param.args[0];
+                        }
                         if (Boolean.TRUE.equals(sReenteringBlurFreq.get())) {
                             return;
                         }
@@ -2002,25 +2302,39 @@ public final class MainHook implements IXposedHookLoadPackage {
                         long unlockMs = sLastUnlockUptimeMs.get();
                         long now = SystemClock.uptimeMillis();
                         long elapsed = (unlockMs > 0L) ? (now - unlockMs) : Long.MAX_VALUE;
-                        if (elapsed >= 0L && elapsed < POST_UNLOCK_STATIC_BLUR_MS) {
+                        long staticUntil = sStaticBlurUntilMs.get();
+                        boolean inPostUnlock = (elapsed >= 0L && elapsed < POST_UNLOCK_STATIC_BLUR_MS);
+                        boolean inAodOrMusicTrans = (now < staticUntil) || sInPanoramicAodUi.get();
+                        if (inPostUnlock || inAodOrMusicTrans) {
                             param.args[1] = Integer.valueOf(-1);
-                            if (sBlurGuardFirstHit.compareAndSet(false, true)) {
+                            if (inPostUnlock && sBlurGuardFirstHit.compareAndSet(false, true)) {
                                 Log.i(TAG, "BlurStormGuard active: post-unlock (" + elapsed
                                         + "ms) shade blurFrequency " + freq + " -> -1 (STATIC)");
+                            } else if (inAodOrMusicTrans && sAodMusicBlurFirstHit.compareAndSet(false, true)) {
+                                Log.i(TAG, "BlurStormGuard active: AOD/Music transition blurFrequency "
+                                        + freq + " -> -1 (STATIC)");
                             }
                             final long gen = sBlurRestoreGen.incrementAndGet();
                             final Context appCtx = (param.args[0] instanceof Context)
-                                    ? ((Context) param.args[0]).getApplicationContext() : null;
-                            Handler h = getSysUiMainHandler();
+                                    ? ((Context) param.args[0]).getApplicationContext() : sBlurAppContext;
+                            final Handler h = getSysUiMainHandler();
                             if (h != null && appCtx != null) {
-                                long delay = (POST_UNLOCK_STATIC_BLUR_MS + 100L) - elapsed;
+                                long delayPostUnlock = inPostUnlock ? ((POST_UNLOCK_STATIC_BLUR_MS + 100L) - elapsed) : 0L;
+                                long delayStaticWin = (now < staticUntil) ? ((staticUntil + 100L) - now) : 0L;
+                                long delay = Math.max(delayPostUnlock, delayStaticWin);
                                 if (delay < 150L) {
                                     delay = 150L;
                                 }
                                 h.postDelayed(new Runnable() {
                                     @Override
                                     public void run() {
-                                        if (sBlurRestoreGen.get() != gen || !sShadeBlurResumed.get()) {
+                                        if (sBlurRestoreGen.get() != gen || !sShadeBlurResumed.get()
+                                                || sInPanoramicAodUi.get() || sVolumeBlurActive) {
+                                            return;
+                                        }
+                                        long rem = sStaticBlurUntilMs.get() - SystemClock.uptimeMillis();
+                                        if (rem > 20L) {
+                                            h.postDelayed(this, rem + 80L);
                                             return;
                                         }
                                         sReenteringBlurFreq.set(Boolean.TRUE);
@@ -2050,7 +2364,394 @@ public final class MainHook implements IXposedHookLoadPackage {
             Log.w(TAG, "BlurStormGuard: Blur.setBlurFrequency hook skipped: " + t.getMessage());
         }
 
-        XposedBridge.log(TAG + ": Installed SystemUI BlurShot Storm Guard v1.10 (" + hooked + "/3 hooks)");
-        Log.i(TAG, "Installed SystemUI BlurShot Storm Guard v1.10 (" + hooked + "/3 hooks)");
+        // 4. Fluid Cloud & Separate Shade Pull-Down / Dismiss Smoothness (v1.13, 100% stock ColorOS 17)
+        //    - Marks shade expand/dismiss motion window & engages 550ms STATIC (-1) backdrop blur
+        //      so live BlurShot does not contend with Fluid Cloud capsule + QS media card animation.
+        //    - Defers MediaSeedling periodic 1000ms tick (msg.what == 2) cleanly past the 600ms swipe
+        //      window (never dropping or breaking the timer chain; real play/pause msg.what == 1 untouched).
+        try {
+            int shadeHooked = 0;
+            Class<?> pagerCtrlCls = XposedHelpers.findClassIfExists(
+                    "com.oplus.systemui.separate.OplusPanelViewPagerController", cl);
+            if (pagerCtrlCls != null) {
+                if (hookOptional(pagerCtrlCls, "initExpanded", MotionEvent.class, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        extendShadeMotionWindow(600L);
+                        proactiveStaticBlurIfNeeded(550L, "panelInitExpanded");
+                    }
+                })) shadeHooked++;
+            }
+            Class<?> sysStateCls = XposedHelpers.findClassIfExists(
+                    "com.oplus.systemui.separate.OplusPanelViewPagerController$sysStateControllerListener$1", cl);
+            if (sysStateCls != null) {
+                if (hookOptional(sysStateCls, "onPanelExpandedChanged", boolean.class, View.class, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        boolean expanded = (param.args != null && param.args.length > 0 && param.args[0] instanceof Boolean)
+                                && ((Boolean) param.args[0]).booleanValue();
+                        extendShadeMotionWindow(600L);
+                        proactiveStaticBlurIfNeeded(550L, expanded ? "panelExpand" : "panelDismiss");
+                    }
+                })) shadeHooked++;
+            }
+            if (shadeHooked > 0) {
+                hooked++;
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "BlurStormGuard: OplusPanelViewPagerController hook skipped: " + t.getMessage());
+        }
+
+        try {
+            Class<?> seedlingHandlerCls = XposedHelpers.findClassIfExists(
+                    "com.oplus.systemui.media.seedling.MediaSeedling$mainHandler$1", cl);
+            if (seedlingHandlerCls != null) {
+                XposedHelpers.findAndHookMethod(seedlingHandlerCls, "handleMessage", Message.class, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        Object arg0 = (param.args != null && param.args.length > 0) ? param.args[0] : null;
+                        if (!(arg0 instanceof Message)) {
+                            return;
+                        }
+                        Message msg = (Message) arg0;
+                        if (msg.what != 2) {
+                            return;
+                        }
+                        long now = SystemClock.uptimeMillis();
+                        long until = sShadeMotionUntilMs.get();
+                        if (now < until && param.thisObject instanceof Handler) {
+                            long defer = (until - now) + 60L;
+                            if (defer < 120L) {
+                                defer = 120L;
+                            } else if (defer > 650L) {
+                                defer = 650L;
+                            }
+                            Handler mh = (Handler) param.thisObject;
+                            Message copy = Message.obtain(msg);
+                            mh.removeMessages(2);
+                            mh.sendMessageDelayed(copy, defer);
+                            param.setResult(null);
+                            if (sFluidCloudDeferFirstHit.compareAndSet(false, true)) {
+                                Log.i(TAG, "FluidCloudGuard active: deferred periodic MediaSeedling tick by "
+                                        + defer + "ms during shade animation");
+                            }
+                        }
+                    }
+                });
+                hooked++;
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "BlurStormGuard: MediaSeedling$mainHandler$1 hook skipped: " + t.getMessage());
+        }
+
+        XposedBridge.log(TAG + ": Installed SystemUI BlurShot & FluidCloud Storm Guard v1.13 (" + hooked + "/8 hooks)");
+        Log.i(TAG, "Installed SystemUI BlurShot & FluidCloud Storm Guard v1.13 (" + hooked + "/8 hooks)");
+    }
+
+    // -------------------------------------------------------------------------
+    // SystemUI Music Lockscreen 120Hz & BackdropBlurView Coalescer (v1.11)
+    // 1. OplusFrameRateManager.doSetFrameRate(float, Set): prevents Immersive Media / Seedling
+    //    plugins from capping SystemUI below 120Hz when persist.k60.aod.lock_120hz=1.
+    // 2. OplusViewBackgroundRenderEffect.setBackgroundRenderEffect(RenderEffect, View):
+    //    coalesces redundant same-frame BackdropBlurView RenderEffect rebuilds (<16ms + trailing sync)
+    //    during Music Lockscreen Clock switch and Panoramic AOD transitions.
+    // -------------------------------------------------------------------------
+    private static void hookSystemUiMusicSmoothness(final ClassLoader cl) {
+        int hooked = 0;
+
+        // 1. Prevent per-process FPS throttling below 120Hz in SystemUI
+        try {
+            Class<?> frmCls = XposedHelpers.findClassIfExists(
+                    "com.oplusos.systemui.common.sched.OplusFrameRateManager", cl);
+            if (frmCls != null) {
+                XposedHelpers.findAndHookMethod(frmCls, "doSetFrameRate", float.class, Set.class,
+                        new XC_MethodHook() {
+                            @Override
+                            protected void beforeHookedMethod(MethodHookParam param) {
+                                if (param.args == null || param.args.length < 1 || !(param.args[0] instanceof Float)) {
+                                    return;
+                                }
+                                float fps = ((Float) param.args[0]).floatValue();
+                                if (fps > 0.0f && fps < 119.0f && isLock120HzEnabled(cl)) {
+                                    param.args[0] = Float.valueOf(0.0f);
+                                    if (sFpsGuardFirstHit.compareAndSet(false, true)) {
+                                        Log.i(TAG, "MusicSmoothness: cleared OplusFrameRateManager cap "
+                                                + fps + "fps -> 0 (native 120Hz)");
+                                    }
+                                }
+                            }
+                        });
+                hooked++;
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "MusicSmoothness: OplusFrameRateManager hook skipped: " + t.getMessage());
+        }
+
+        // 2. Same-frame coalescer for SystemUIPlugin BackdropBlurView background RenderEffect
+        try {
+            Class<?> bgReCls = XposedHelpers.findClassIfExists(
+                    "com.oplus.view.OplusViewBackgroundRenderEffect", cl);
+            if (bgReCls != null) {
+                XposedHelpers.findAndHookMethod(bgReCls, "setBackgroundRenderEffect",
+                        RenderEffect.class, View.class, new XC_MethodHook() {
+                            @Override
+                            protected void beforeHookedMethod(MethodHookParam param) {
+                                if (Looper.myLooper() != Looper.getMainLooper()) {
+                                    return;
+                                }
+                                if (Boolean.TRUE.equals(sInDeferredBackdropBlur.get())) {
+                                    return;
+                                }
+                                if (param.args == null || param.args.length < 2 || !(param.args[1] instanceof View)) {
+                                    return;
+                                }
+                                final View view = (View) param.args[1];
+                                if (!view.getClass().getName().endsWith(".BackdropBlurView")) {
+                                    return;
+                                }
+                                final RenderEffect effect = (param.args[0] instanceof RenderEffect)
+                                        ? (RenderEffect) param.args[0] : null;
+                                if (effect == null) {
+                                    Runnable stale = sPendingBackdropBlur.remove(view);
+                                    sLatestBackdropEffect.remove(view);
+                                    if (stale != null) {
+                                        Handler h = getSysUiMainHandler();
+                                        if (h != null) {
+                                            h.removeCallbacks(stale);
+                                        }
+                                    }
+                                    sLastBackdropBlurMs.put(view, SystemClock.uptimeMillis());
+                                    return;
+                                }
+                                long now = SystemClock.uptimeMillis();
+                                Long prev = sLastBackdropBlurMs.get(view);
+                                if (prev != null && (now - prev) < 16L) {
+                                    sLatestBackdropEffect.put(view, effect);
+                                    if (sBackdropCoalesceFirstHit.compareAndSet(false, true)) {
+                                        Log.i(TAG, "MusicSmoothness: BackdropBlurView RenderEffect coalescer active");
+                                    }
+                                    param.setResult(null);
+                                    if (!sPendingBackdropBlur.containsKey(view)) {
+                                        final WeakReference<View> ref = new WeakReference<View>(view);
+                                        final Member method = param.method;
+                                        Runnable trailing = new Runnable() {
+                                            @Override
+                                            public void run() {
+                                                View target = ref.get();
+                                                if (target == null) {
+                                                    return;
+                                                }
+                                                sPendingBackdropBlur.remove(target);
+                                                RenderEffect latest = sLatestBackdropEffect.remove(target);
+                                                if (latest == null) {
+                                                    return;
+                                                }
+                                                sLastBackdropBlurMs.put(target, SystemClock.uptimeMillis());
+                                                sInDeferredBackdropBlur.set(Boolean.TRUE);
+                                                try {
+                                                    XposedBridge.invokeOriginalMethod(method, null,
+                                                            new Object[]{latest, target});
+                                                } catch (Throwable ignored) {
+                                                } finally {
+                                                    sInDeferredBackdropBlur.set(Boolean.FALSE);
+                                                }
+                                            }
+                                        };
+                                        Handler h = getSysUiMainHandler();
+                                        if (h != null) {
+                                            sPendingBackdropBlur.put(view, trailing);
+                                            h.postDelayed(trailing, 16L);
+                                        }
+                                    }
+                                    return;
+                                }
+                                Runnable stale = sPendingBackdropBlur.remove(view);
+                                sLatestBackdropEffect.remove(view);
+                                if (stale != null) {
+                                    Handler h = getSysUiMainHandler();
+                                    if (h != null) {
+                                        h.removeCallbacks(stale);
+                                    }
+                                }
+                                sLastBackdropBlurMs.put(view, now);
+                            }
+                        });
+                hooked++;
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "MusicSmoothness: OplusViewBackgroundRenderEffect hook skipped: " + t.getMessage());
+        }
+
+        XposedBridge.log(TAG + ": Installed SystemUI Music Lockscreen Smoothness v1.11 (" + hooked + "/2 hooks)");
+        Log.i(TAG, "Installed SystemUI Music Lockscreen Smoothness v1.11 (" + hooked + "/2 hooks)");
+    }
+
+    // -------------------------------------------------------------------------
+    // Crisp Music + System Notification Audio Ducking (system_server, v1.11)
+    // Root cause proven via AudioFlinger + services.jar + dax-default.xml:
+    //   - Stock PlaybackActivityMonitor.DUCK_VSHAPE ducks USAGE_MEDIA only to 0.20f (-14 dB)
+    //     over a slow 500ms ramp (getFocusRampTimeMs(3, USAGE_NOTIFICATION) = 500ms).
+    //   - On K60 ColorOS 17, Music plays via AudioOut_1D (Dolby DAP_offload with Volume Leveler
+    //     + Surround Decoder + Dialog Enhancer) at ~-30dB while Notification plays on AudioOut_15
+    //     at ~-40dB -> -44dB vs -40dB leaves only 4dB separation, causing muddy/chaotic clashing.
+    // Fix:
+    //   - Strictly when USAGE_NOTIFICATION / USAGE_NOTIFICATION_EVENT ducks USAGE_MEDIA/GAME:
+    //     1. Swap DUCK_VSHAPE (id=1) to -26dB (0.05f) over 220ms (same ID=1 so native
+    //        DuckedApp.removeUnduckAll() reverses cleanly with zero stuck-duck risk!).
+    //     2. Sync MediaFocusControl.getFocusRampTimeMs(3, USAGE_NOTIFICATION) 500ms -> 220ms.
+    //   - Runtime toggleable via persist.k60.audio.crisp_notif_duck (default 0; clean parallel mixing via v3.7 libeffectextimpl.so fix).
+    // -------------------------------------------------------------------------
+    private static boolean isCrispNotifDuckEnabled(ClassLoader cl) {
+        return readSysPropInt(cl, "persist.k60.audio.crisp_notif_duck", 0) != 0;
+    }
+
+    private static boolean isNotificationDuckUsage(int usage) {
+        return usage == AudioAttributes.USAGE_NOTIFICATION
+                || usage == AudioAttributes.USAGE_NOTIFICATION_EVENT
+                || usage == AudioAttributes.USAGE_NOTIFICATION_COMMUNICATION_INSTANT;
+    }
+
+    private static boolean isMediaOrGameUsage(int usage) {
+        return usage == AudioAttributes.USAGE_MEDIA
+                || usage == AudioAttributes.USAGE_GAME
+                || usage == AudioAttributes.USAGE_UNKNOWN;
+    }
+
+    private static VolumeShaper.Configuration getCrispNotifDuckVShape() {
+        VolumeShaper.Configuration cfg = sCrispNotifDuckConfig;
+        if (cfg == null) {
+            VolumeShaper.Configuration.Builder b = new VolumeShaper.Configuration.Builder();
+            XposedHelpers.callMethod(b, "setId", 1); // exact match to PlaybackActivityMonitor.DUCK_ID
+            b.setCurve(new float[]{0.0f, 1.0f}, new float[]{1.0f, CRISP_NOTIF_DUCK_LEVEL});
+            XposedHelpers.callMethod(b, "setOptionFlags", 2); // OPTION_FLAG_CLOCK_TIME
+            b.setDuration((long) CRISP_NOTIF_DUCK_RAMP_MS);
+            cfg = b.build();
+            sCrispNotifDuckConfig = cfg;
+        }
+        return cfg;
+    }
+
+    private static void hookAudioNotificationDuckClarity(final ClassLoader cl) {
+        int hooked = 0;
+
+        // 1. Flag notification-over-media duck window inside PlaybackActivityMonitor.duckPlayers
+        try {
+            Class<?> pamCls = XposedHelpers.findClassIfExists(
+                    "com.android.server.audio.PlaybackActivityMonitor", cl);
+            Class<?> frCls = XposedHelpers.findClassIfExists(
+                    "com.android.server.audio.FocusRequester", cl);
+            if (pamCls != null && frCls != null) {
+                XposedHelpers.findAndHookMethod(pamCls, "duckPlayers", frCls, frCls, boolean.class,
+                        new XC_MethodHook() {
+                            @Override
+                            protected void beforeHookedMethod(MethodHookParam param) {
+                                sInNotifDuckOverMedia.set(Boolean.FALSE);
+                                if (!isCrispNotifDuckEnabled(cl)) {
+                                    return;
+                                }
+                                Object winner = (param.args != null && param.args.length > 0) ? param.args[0] : null;
+                                Object loser = (param.args != null && param.args.length > 1) ? param.args[1] : null;
+                                if (winner == null || loser == null) {
+                                    return;
+                                }
+                                try {
+                                    int gainReq = (Integer) XposedHelpers.callMethod(winner, "getGainRequest");
+                                    if (gainReq != AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK) {
+                                        return;
+                                    }
+                                    AudioAttributes winAa = (AudioAttributes) XposedHelpers.callMethod(
+                                            winner, "getAudioAttributes");
+                                    AudioAttributes loseAa = (AudioAttributes) XposedHelpers.callMethod(
+                                            loser, "getAudioAttributes");
+                                    if (winAa != null && loseAa != null
+                                            && isNotificationDuckUsage(winAa.getUsage())
+                                            && isMediaOrGameUsage(loseAa.getUsage())) {
+                                        sInNotifDuckOverMedia.set(Boolean.TRUE);
+                                    }
+                                } catch (Throwable ignored) {
+                                }
+                            }
+
+                            @Override
+                            protected void afterHookedMethod(MethodHookParam param) {
+                                sInNotifDuckOverMedia.set(Boolean.FALSE);
+                            }
+                        });
+                hooked++;
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "AudioDuckClarity: PlaybackActivityMonitor.duckPlayers hook skipped: " + t.getMessage());
+        }
+
+        // 2. Apply -26dB / 220ms VolumeShaper (same DUCK_ID=1) inside PlayerProxy.applyVolumeShaper
+        try {
+            Class<?> proxyCls = XposedHelpers.findClassIfExists("android.media.PlayerProxy", cl);
+            if (proxyCls != null) {
+                XposedHelpers.findAndHookMethod(proxyCls, "applyVolumeShaper",
+                        VolumeShaper.Configuration.class, VolumeShaper.Operation.class,
+                        new XC_MethodHook() {
+                            @Override
+                            protected void beforeHookedMethod(MethodHookParam param) {
+                                if (!Boolean.TRUE.equals(sInNotifDuckOverMedia.get())) {
+                                    return;
+                                }
+                                if (param.args == null || param.args.length < 1
+                                        || !(param.args[0] instanceof VolumeShaper.Configuration)) {
+                                    return;
+                                }
+                                VolumeShaper.Configuration orig = (VolumeShaper.Configuration) param.args[0];
+                                Object idObj = XposedHelpers.callMethod(orig, "getId");
+                                if (idObj instanceof Integer && ((Integer) idObj).intValue() == 1) {
+                                    param.args[0] = getCrispNotifDuckVShape();
+                                    if (sNotifDuckFirstHit.compareAndSet(false, true)) {
+                                        Log.i(TAG, "AudioDuckClarity active: notification duck upgraded 0.20f/500ms -> "
+                                                + CRISP_NOTIF_DUCK_LEVEL + "f/" + CRISP_NOTIF_DUCK_RAMP_MS + "ms");
+                                    }
+                                }
+                            }
+                        });
+                hooked++;
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "AudioDuckClarity: PlayerProxy.applyVolumeShaper hook skipped: " + t.getMessage());
+        }
+
+        // 3. Sync MediaFocusControl.getFocusRampTimeMs(3, USAGE_NOTIFICATION) 500ms -> 220ms
+        try {
+            Class<?> mfcCls = XposedHelpers.findClassIfExists(
+                    "com.android.server.audio.MediaFocusControl", cl);
+            if (mfcCls != null) {
+                XposedHelpers.findAndHookMethod(mfcCls, "getFocusRampTimeMs",
+                        int.class, AudioAttributes.class, new XC_MethodHook() {
+                            @Override
+                            protected void beforeHookedMethod(MethodHookParam param) {
+                                if (!isCrispNotifDuckEnabled(cl)) {
+                                    return;
+                                }
+                                if (param.args == null || param.args.length < 2
+                                        || !(param.args[0] instanceof Integer)
+                                        || !(param.args[1] instanceof AudioAttributes)) {
+                                    return;
+                                }
+                                int gain = ((Integer) param.args[0]).intValue();
+                                AudioAttributes aa = (AudioAttributes) param.args[1];
+                                if (gain == AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
+                                        && isNotificationDuckUsage(aa.getUsage())) {
+                                    param.setResult(Integer.valueOf(CRISP_NOTIF_DUCK_RAMP_MS));
+                                    if (sNotifRampFirstHit.compareAndSet(false, true)) {
+                                        Log.i(TAG, "AudioDuckClarity active: notification ramp synced 500ms -> "
+                                                + CRISP_NOTIF_DUCK_RAMP_MS + "ms");
+                                    }
+                                }
+                            }
+                        });
+                hooked++;
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "AudioDuckClarity: MediaFocusControl.getFocusRampTimeMs hook skipped: " + t.getMessage());
+        }
+
+        XposedBridge.log(TAG + ": Installed Audio Notification Ducking Clarity v1.11 (" + hooked + "/3 hooks)");
+        Log.i(TAG, "Installed Audio Notification Ducking Clarity v1.11 (" + hooked + "/3 hooks)");
     }
 }

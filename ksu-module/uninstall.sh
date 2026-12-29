@@ -12,14 +12,15 @@ for pf in "$PIDFILE" "$PWRPIDFILE"; do
     rm -f "$pf"
   fi
 done
-rm -f "$TIDCACHE" "$GENFILE" "$BOOSTGENFILE"
+rm -f "$TIDCACHE" "$GENFILE" "$BOOSTGENFILE" "/dev/k60_coloros17_aio.perfmode"
 pkill -f 'logcat -b events -T 1 -s screen_toggled:I' 2>/dev/null
 pkill -f 'getevent /dev/input/event' 2>/dev/null
 
-# Restore AOD, display, camera, pocket settings
+# Restore AOD, display, camera, pocket, audio settings
 setprop vendor.tk.aod_doze 0
 setprop persist.k60.aod.doze_level ""
 setprop persist.k60.aod.lock_120hz ""
+setprop persist.k60.audio.crisp_notif_duck ""
 setprop persist.vendor.camera.privapp.list ""
 setprop debug.sf.oplus_display_trace.enable 1
 setprop persist.systemui.trim.memory.value ""
@@ -43,8 +44,14 @@ for g in display systemui top-app foreground touch; do
   echo 0 > /dev/cpuctl/$g/cpu.uclamp.min 2>/dev/null
   echo 0 > /dev/cpuctl/$g/cpu.uclamp.latency_sensitive 2>/dev/null
 done
+echo 300000 > /sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq 2>/dev/null
+echo 633600 > /sys/devices/system/cpu/cpufreq/policy4/scaling_min_freq 2>/dev/null
+echo 787200 > /sys/devices/system/cpu/cpufreq/policy7/scaling_min_freq 2>/dev/null
+echo 2 > /sys/devices/system/cpu/cpu4/core_ctl/min_cpus 2>/dev/null
+echo 0 > /sys/devices/system/cpu/cpu7/core_ctl/min_cpus 2>/dev/null
 echo 12 > /sys/class/kgsl/kgsl-3d0/min_pwrlevel 2>/dev/null
 echo 11 > /sys/class/kgsl/kgsl-3d0/default_pwrlevel 2>/dev/null
+echo 1 > /sys/class/kgsl/kgsl-3d0/bus_split 2>/dev/null
 echo 80 > /sys/class/kgsl/kgsl-3d0/idle_timer 2>/dev/null
 echo 0 > /sys/devices/system/cpu/bus_dcvs/DDR/boost_freq 2>/dev/null
 echo 0 > /sys/devices/system/cpu/bus_dcvs/L3/boost_freq 2>/dev/null

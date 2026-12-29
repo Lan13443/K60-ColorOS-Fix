@@ -6,7 +6,7 @@ LOCK_120HZ=1
 TRANSITION_BOOST=1
 APP_LAUNCH_BOOST=1
 SM8475_CUSTOM_SCHED=1
-REMOVE_SYS_THERMAL=0
+REMOVE_SYS_THERMAL=1
 AOD_LPM_SETTLE_STEPS=9
 [ -f "$CFG" ] && . "$CFG" 2>/dev/null
 
@@ -24,4 +24,4 @@ else
   echo "AOD_DOZE_LEVEL=$NEW_LVL" >> "$CFG"
 fi
 setprop persist.k60.aod.doze_level "$NEW_LVL" 2>/dev/null
-echo "已切换全屏 AOD 亮度档位为: $LABEL（其余 SM8475 调度与配置保持不变）"
+echo "已切换全屏 AOD 亮度档位为: $LABEL（其余 SM8475 调度/去温控配置保持不变）"

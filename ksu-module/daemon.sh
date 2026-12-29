@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# K60 ColorOS Fix Daemon (v3.5 - SM8475 / mondrian)
+# K60 ColorOS Fix Daemon (v3.8 - SM8475 / mondrian)
 # Pure userspace event-driven orchestrator (0% idle CPU, zero /system or /vendor writes)
 trap '' HUP
 MODDIR="${0%/*}"
@@ -8,6 +8,7 @@ PWRPIDFILE="/dev/k60_coloros17_aio.pwr.pid"
 TIDCACHE="/dev/k60_coloros17_aio.tids"
 GENFILE="/dev/k60_coloros17_aio.gen"
 BOOSTGENFILE="/dev/k60_coloros17_aio.bgen"
+PERFMODEFILE="/dev/k60_coloros17_aio.perfmode"
 
 DOZE_NODE="/sys/class/mi_display/disp-DSI-0/doze_brightness"
 BL_NODE="/sys/class/backlight/panel0-backlight/brightness"
@@ -32,9 +33,10 @@ _c7m=$(cat /sys/devices/system/cpu/cpufreq/policy7/cpuinfo_max_freq 2>/dev/null)
 [ -n "$_c0m" ] && CPU0_MAX="$_c0m"
 [ -n "$_c4m" ] && CPU4_MAX="$_c4m"
 [ -n "$_c7m" ] && CPU7_MAX="$_c7m"
-# Efficiency-first idle core floors: allow 1 Gold core & Prime X2 to sleep when idle (0 standby drain)
+# Efficiency-first sleep/balanced idle core floors
 CPU4_MIN_DEF=2
 CPU7_MIN_DEF=0
+ACTIVE_TIER="bal"
 
 load_cfg() {
   AOD_DOZE_LEVEL=1
@@ -45,7 +47,59 @@ load_cfg() {
   REMOVE_SYS_THERMAL=0
   AOD_LPM_SETTLE_STEPS=9
   AOD_SKIP_LPM_WHEN_BL_ACTIVE=1
+  PERF_PROFILE="auto"
+  CRISP_NOTIF_DUCK=0
+  ASHLOOPER_MIN_TIMEOUT=85
+  KEEP_USB_ADB=0
   [ -f "$MODDIR/config.sh" ] && . "$MODDIR/config.sh" 2>/dev/null
+}
+
+# Zero-fork tier resolver: sets ACTIVE_TIER to "extreme" | "perf" | "bal"
+resolve_perf_tier() {
+  case "$PERF_PROFILE" in
+    extreme|EXTREME)
+      ACTIVE_TIER="extreme"
+      ;;
+    performance|perf|PERF|PERFORMANCE)
+      ACTIVE_TIER="perf"
+      ;;
+    balanced|bal|BAL|BALANCED)
+      ACTIVE_TIER="bal"
+      ;;
+    *)
+      _hp="0"
+      [ -r "$PERFMODEFILE" ] && read -r _hp < "$PERFMODEFILE" 2>/dev/null
+      if [ "$_hp" = "1" ]; then
+        ACTIVE_TIER="perf"
+      else
+        ACTIVE_TIER="bal"
+      fi
+      ;;
+  esac
+}
+
+# Slow-path sync of ColorOS High Performance Mode switch (never called inline on hot t=0ms path)
+refresh_perf_mode_cache() {
+  _prev_hp=""
+  [ -r "$PERFMODEFILE" ] && read -r _prev_hp < "$PERFMODEFILE" 2>/dev/null
+  _new_hp=$(settings get system high_performance_mode_on 2>/dev/null)
+  [ "$_new_hp" = "1" ] || _new_hp="0"
+  echo "$_new_hp" > "$PERFMODEFILE"
+  if [ "$_new_hp" != "$_prev_hp" ] && [ "$PERF_PROFILE" = "auto" ]; then
+    apply_sm8475_sched
+  fi
+}
+
+# Keep AshLooper boot timeout floor >= ASHLOOPER_MIN_TIMEOUT (prevents auto-shrink to 38-45s causing false 2nd-screen reboot loops)
+guard_ashlooper_timeout() {
+  [ -n "$ASHLOOPER_MIN_TIMEOUT" ] && [ "$ASHLOOPER_MIN_TIMEOUT" -gt 0 ] 2>/dev/null || return 0
+  [ "$ASHLOOPER_MIN_TIMEOUT" -le 100 ] 2>/dev/null || ASHLOOPER_MIN_TIMEOUT=85
+  _ap="/data/adb/modules/AshLooper/settings.prop"
+  [ -r "$_ap" ] && [ -w "$_ap" ] || return 0
+  _cur_to=$(awk -F= '/^timeout=/{print $2; exit}' "$_ap" 2>/dev/null)
+  if [ -n "$_cur_to" ] && [ "$_cur_to" -lt "$ASHLOOPER_MIN_TIMEOUT" ] 2>/dev/null; then
+    sed -i "s/^timeout=.*/timeout=$ASHLOOPER_MIN_TIMEOUT/" "$_ap" 2>/dev/null
+  fi
 }
 
 # Resolve hardware power-key evdev dynamically by kernel device name ("pmic_pwrkey")
@@ -129,7 +183,7 @@ sync_ui_cpuset_lane() {
   fi
 }
 
-# Permanent PC ADB RSA whitelist + anti-revoke + stop ColorOS USB reconnect popups
+# Permanent PC ADB RSA whitelist + anti-revoke + Developer Mode & clean Qualcomm USB gadget guard
 guard_adb_whitelist() {
   PUB="$MODDIR/adb_whitelist.pub"
   KEYS="/data/misc/adb/adb_keys"
@@ -149,11 +203,41 @@ guard_adb_whitelist() {
       chcon u:object_r:adb_keys_file:s0 "$KEYS" 2>/dev/null
     fi
   fi
-  settings put global adb_allowed_connection_time 0 2>/dev/null
-  settings put global adb_enabled 1 2>/dev/null
-  settings put global development_settings_enabled 1 2>/dev/null
-  settings put system usb_no_ask_again 1 2>/dev/null
-  settings put system usb_remeber_selection 1 2>/dev/null
+  if [ "$KEEP_USB_ADB" = "1" ]; then
+    [ "$(settings get global adb_allowed_connection_time 2>/dev/null)" = "0" ] || settings put global adb_allowed_connection_time 0 2>/dev/null
+    [ "$(settings get global development_settings_enabled 2>/dev/null)" = "1" ] || settings put global development_settings_enabled 1 2>/dev/null
+    [ "$(settings get global adb_enabled 2>/dev/null)" = "1" ] || settings put global adb_enabled 1 2>/dev/null
+    [ "$(settings get system usb_no_ask_again 2>/dev/null)" = "1" ] || settings put system usb_no_ask_again 1 2>/dev/null
+    [ "$(settings get system usb_remeber_selection 2>/dev/null)" = "1" ] || settings put system usb_remeber_selection 1 2>/dev/null
+  fi
+
+  # Only guard Qualcomm USB ADB gadget when user has USB debugging enabled (or KEEP_USB_ADB=1)
+  if [ "$KEEP_USB_ADB" = "1" ] || [ "$(settings get global adb_enabled 2>/dev/null)" = "1" ]; then
+    [ "$(settings get global adb_allowed_connection_time 2>/dev/null)" = "0" ] || settings put global adb_allowed_connection_time 0 2>/dev/null
+    # Prevent init.qcom.usb.rc (on boot: setprop sys.usb.config ${persist.vendor.usb.config}) from resetting USB to mtp -> locked mtp,adb
+    [ "$(getprop persist.vendor.usb.config 2>/dev/null)" = "adb" ] || setprop persist.vendor.usb.config adb 2>/dev/null
+    [ "$(getprop persist.sys.usb.config 2>/dev/null)" = "adb" ] || setprop persist.sys.usb.config adb 2>/dev/null
+
+    # Self-heal broken USB gadget state (adbd stopped, adb stripped, or early-boot locked mtp,adb composite hang)
+    _usb_cfg=$(getprop sys.usb.config 2>/dev/null)
+    _adbd_svc=$(getprop init.svc.adbd 2>/dev/null)
+    read -r _u_up _ < /proc/uptime 2>/dev/null
+    _u_sec="${_u_up%%.*}"
+    if [ "$_adbd_svc" != "running" ]; then
+      setprop sys.usb.config adb 2>/dev/null
+    else
+      case "$_usb_cfg" in
+        *adb*)
+          if [ "$_usb_cfg" = "mtp,adb" ] && [ -n "$_u_sec" ] && [ "$_u_sec" -lt 95 ] 2>/dev/null; then
+            setprop sys.usb.config adb 2>/dev/null
+          fi
+          ;;
+        *)
+          setprop sys.usb.config adb 2>/dev/null
+          ;;
+      esac
+    fi
+  fi
 }
 
 # Disable userspace thermal throttling (horae / mi_thermald / tk_thermctl / tk_thermmode)
@@ -233,10 +317,8 @@ apply_system_health_tuning() {
     echo bbr > /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null
   fi
 
-  # Enable Android USAP cold-launch pre-fork pool dynamically via DeviceConfig
-  device_config put runtime_native usap_pool_enabled true >/dev/null 2>&1
-  device_config put runtime_native usap_pool_size_max 3 >/dev/null 2>&1
-  device_config put runtime_native usap_pool_size_min 1 >/dev/null 2>&1
+  # Keep USAP disabled via DeviceConfig (prevents Android 17 + Zygisk Next AppZygote connectToZygote deadlocks)
+  device_config put runtime_native usap_pool_enabled false >/dev/null 2>&1
 
   # Stop orphaned Xiaomi MIUI memory daemon (0 memcg procs on ColorOS 17; saves ~2.1% idle background CPU)
   stop mimd-service 2>/dev/null
@@ -244,143 +326,203 @@ apply_system_health_tuning() {
   guard_ui_memcg
 }
 
-# Exclusive SM8475 (8+ Gen 1 / TSMC 4nm) Daily-Smooth + Low-Power CPU / WALT / CoreCtl / GPU tuning
+# Mode-Aware & Screen-State-Aware SM8475 (8+ Gen 1 / taro) CPU / WALT / CoreCtl / GPU / Bus Scheduler
+# - Screen OFF (DOZE/OFF): ALWAYS ultra-low-power sleep floors (0 standby drain even in Performance/Extreme mode)
+# - Screen ON + balanced:  efficiency-calibrated daily-smooth profile
+# - Screen ON + perf:      aggressive flagship profile (synced to ColorOS high_performance_mode_on=1):
+#                          Prime X2 & all 3x Gold online (0 hotplug stutter), higher min/hispeed freqs,
+#                          Adreno 730 515MHz floor / 710MHz wake / bus_split=0, DDR 1.71GHz & L3 1.08GHz active floor
+# - Screen ON + extreme:   maximum sustained responsiveness (645MHz GPU floor / 815MHz wake / DDR 2.09GHz / L3 1.38GHz)
 apply_sm8475_sched() {
   [ "$SM8475_CUSTOM_SCHED" = "1" ] || return 0
 
-  # 1. Little Cluster (4x Cortex-A510): unlock true 300MHz idle floor (vs stock 556.8MHz) + 1132.8MHz efficiency hispeed
+  if is_screen_on; then
+    resolve_perf_tier
+    _tier="$ACTIVE_TIER"
+  else
+    _tier="sleep"
+  fi
+
   p0="/sys/devices/system/cpu/cpufreq/policy0"
+  p4="/sys/devices/system/cpu/cpufreq/policy4"
+  p7="/sys/devices/system/cpu/cpufreq/policy7"
+
+  case "$_tier" in
+    extreme)
+      _p0_min=940800;  _p0_hs=1555200; _p0_hl=60; _p0_up=0;    _p0_dn=25000; _p0_rtg=1440000
+      _p4_min=1440000; _p4_hs=2227200; _p4_hl=55; _p4_up=0;    _p4_dn=35000; _p4_rtg=1996800; _c4_min=3; _c4_od=1200; _c4_bu="30 30 30"; _c4_bd="12 12 12"
+      _p7_min=1651200; _p7_hs=2592000; _p7_hl=55; _p7_up=0;    _p7_dn=30000; _p7_rtg=2361600; _c7_min=1; _c7_od=1200; _c7_bu=30; _c7_bd=12
+      _dmig="18 32"; _umig="28 45"; _gdmig=32; _gumig=45; _mub=10; _muu=10
+      _rt_uc=448; _d_sh=6144; _s_sh=6144; _d_uc=68; _s_uc=75; _t_uc=60; _f_uc=25; _tc_uc=65
+      _g_min=5; _g_def=2; _g_bs=0; _g_idle=160; _ddr_f=2092000; _l3_f=1382400
+      ;;
+    perf)
+      _p0_min=691200;  _p0_hs=1440000; _p0_hl=65; _p0_up=0;    _p0_dn=20000; _p0_rtg=1324800
+      _p4_min=1113600; _p4_hs=1996800; _p4_hl=60; _p4_up=0;    _p4_dn=30000; _p4_rtg=1766400; _c4_min=3; _c4_od=1000; _c4_bu="35 35 35"; _c4_bd="15 15 15"
+      _p7_min=1286400; _p7_hs=2361600; _p7_hl=60; _p7_up=0;    _p7_dn=25000; _p7_rtg=2131200; _c7_min=1; _c7_od=1000; _c7_bu=35; _c7_bd=15
+      _dmig="24 42"; _umig="38 56"; _gdmig=40; _gumig=56; _mub=15; _muu=15
+      _rt_uc=384; _d_sh=6144; _s_sh=6144; _d_uc=58; _s_uc=65; _t_uc=48; _f_uc=18; _tc_uc=55
+      _g_min=7; _g_def=4; _g_bs=0; _g_idle=120; _ddr_f=1708000; _l3_f=1075200
+      ;;
+    *)
+      # balanced & sleep (efficiency-calibrated)
+      _p0_min=300000;  _p0_hs=1132800; _p0_hl=82; _p0_up=500;  _p0_dn=10000; _p0_rtg=1056000
+      _p4_min=633600;  _p4_hs=1651200; _p4_hl=80; _p4_up=500;  _p4_dn=15000; _p4_rtg=1324800; _c4_min="$CPU4_MIN_DEF"; _c4_od=200; _c4_bu="55 55 55"; _c4_bd="25 25 25"
+      _p7_min=787200;  _p7_hs=1766400; _p7_hl=85; _p7_up=1000; _p7_dn=8000;  _p7_rtg=1401600; _c7_min="$CPU7_MIN_DEF"; _c7_od=150; _c7_bu=55; _c7_bd=25
+      _dmig="42 62"; _umig="58 78"; _gdmig=60; _gumig=78; _mub=30; _muu=25
+      _rt_uc=256; _d_sh=4096; _s_sh=4096; _d_uc=40; _s_uc=45; _t_uc=28; _f_uc=5; _tc_uc=35
+      _g_min="$GPU_MIN_DEF"; _g_def="$GPU_DEF_PWR"; _g_bs=1; _g_idle=64; _ddr_f=0; _l3_f=0
+      ;;
+  esac
+
   if [ -d "$p0" ]; then
-    echo 300000 > "$p0/scaling_min_freq" 2>/dev/null
+    echo "$_p0_min" > "$p0/scaling_min_freq" 2>/dev/null
     echo "$CPU0_MAX" > "$p0/scaling_max_freq" 2>/dev/null
-    echo 1132800 > "$p0/walt/hispeed_freq" 2>/dev/null
-    echo 82 > "$p0/walt/hispeed_load" 2>/dev/null
-    echo 500 > "$p0/walt/up_rate_limit_us" 2>/dev/null
-    echo 10000 > "$p0/walt/down_rate_limit_us" 2>/dev/null
-    echo 1056000 > "$p0/walt/rtg_boost_freq" 2>/dev/null
+    echo "$_p0_hs" > "$p0/walt/hispeed_freq" 2>/dev/null
+    echo "$_p0_hl" > "$p0/walt/hispeed_load" 2>/dev/null
+    echo "$_p0_up" > "$p0/walt/up_rate_limit_us" 2>/dev/null
+    echo "$_p0_dn" > "$p0/walt/down_rate_limit_us" 2>/dev/null
+    echo "$_p0_rtg" > "$p0/walt/rtg_boost_freq" 2>/dev/null
     echo 1 > "$p0/walt/pl" 2>/dev/null
   fi
 
-  # 2. Gold Cluster (3x Cortex-A710 - TSMC 4nm efficiency king): 1651.2MHz sweet-spot hispeed, 1324.8MHz RTG, 15ms anti-jitter hold
-  p4="/sys/devices/system/cpu/cpufreq/policy4"
   if [ -d "$p4" ]; then
-    echo 633600 > "$p4/scaling_min_freq" 2>/dev/null
+    echo "$_p4_min" > "$p4/scaling_min_freq" 2>/dev/null
     echo "$CPU4_MAX" > "$p4/scaling_max_freq" 2>/dev/null
-    echo 1651200 > "$p4/walt/hispeed_freq" 2>/dev/null
-    echo 80 > "$p4/walt/hispeed_load" 2>/dev/null
-    echo 500 > "$p4/walt/up_rate_limit_us" 2>/dev/null
-    echo 15000 > "$p4/walt/down_rate_limit_us" 2>/dev/null
-    echo 1324800 > "$p4/walt/rtg_boost_freq" 2>/dev/null
+    echo "$_p4_hs" > "$p4/walt/hispeed_freq" 2>/dev/null
+    echo "$_p4_hl" > "$p4/walt/hispeed_load" 2>/dev/null
+    echo "$_p4_up" > "$p4/walt/up_rate_limit_us" 2>/dev/null
+    echo "$_p4_dn" > "$p4/walt/down_rate_limit_us" 2>/dev/null
+    echo "$_p4_rtg" > "$p4/walt/rtg_boost_freq" 2>/dev/null
     echo 1 > "$p4/walt/pl" 2>/dev/null
   fi
   if [ -d /sys/devices/system/cpu/cpu4/core_ctl ]; then
     echo 1 > /sys/devices/system/cpu/cpu4/core_ctl/enable 2>/dev/null
     echo 3 > /sys/devices/system/cpu/cpu4/core_ctl/max_cpus 2>/dev/null
-    echo "$CPU4_MIN_DEF" > "$CPU4_MIN" 2>/dev/null
-    echo "55 55 55" > /sys/devices/system/cpu/cpu4/core_ctl/busy_up_thres 2>/dev/null
-    echo "25 25 25" > /sys/devices/system/cpu/cpu4/core_ctl/busy_down_thres 2>/dev/null
-    echo 200 > /sys/devices/system/cpu/cpu4/core_ctl/offline_delay_ms 2>/dev/null
+    echo "$_c4_min" > "$CPU4_MIN" 2>/dev/null
+    echo "$_c4_bu" > /sys/devices/system/cpu/cpu4/core_ctl/busy_up_thres 2>/dev/null
+    echo "$_c4_bd" > /sys/devices/system/cpu/cpu4/core_ctl/busy_down_thres 2>/dev/null
+    echo "$_c4_od" > /sys/devices/system/cpu/cpu4/core_ctl/offline_delay_ms 2>/dev/null
   fi
 
-  # 3. Prime Cluster (1x Cortex-X2): 1766.4MHz sweet-spot hispeed, fast 8ms down-ramp, parks to min_cpus=0 when idle
-  p7="/sys/devices/system/cpu/cpufreq/policy7"
   if [ -d "$p7" ]; then
-    echo 787200 > "$p7/scaling_min_freq" 2>/dev/null
+    echo "$_p7_min" > "$p7/scaling_min_freq" 2>/dev/null
     echo "$CPU7_MAX" > "$p7/scaling_max_freq" 2>/dev/null
-    echo 1766400 > "$p7/walt/hispeed_freq" 2>/dev/null
-    echo 85 > "$p7/walt/hispeed_load" 2>/dev/null
-    echo 1000 > "$p7/walt/up_rate_limit_us" 2>/dev/null
-    echo 8000 > "$p7/walt/down_rate_limit_us" 2>/dev/null
-    echo 1401600 > "$p7/walt/rtg_boost_freq" 2>/dev/null
+    echo "$_p7_hs" > "$p7/walt/hispeed_freq" 2>/dev/null
+    echo "$_p7_hl" > "$p7/walt/hispeed_load" 2>/dev/null
+    echo "$_p7_up" > "$p7/walt/up_rate_limit_us" 2>/dev/null
+    echo "$_p7_dn" > "$p7/walt/down_rate_limit_us" 2>/dev/null
+    echo "$_p7_rtg" > "$p7/walt/rtg_boost_freq" 2>/dev/null
     echo 1 > "$p7/walt/pl" 2>/dev/null
   fi
   if [ -d /sys/devices/system/cpu/cpu7/core_ctl ]; then
     echo 1 > /sys/devices/system/cpu/cpu7/core_ctl/enable 2>/dev/null
     echo 1 > /sys/devices/system/cpu/cpu7/core_ctl/max_cpus 2>/dev/null
-    echo "$CPU7_MIN_DEF" > "$CPU7_MIN" 2>/dev/null
-    echo 55 > /sys/devices/system/cpu/cpu7/core_ctl/busy_up_thres 2>/dev/null
-    echo 25 > /sys/devices/system/cpu/cpu7/core_ctl/busy_down_thres 2>/dev/null
-    echo 150 > /sys/devices/system/cpu/cpu7/core_ctl/offline_delay_ms 2>/dev/null
+    echo "$_c7_min" > "$CPU7_MIN" 2>/dev/null
+    echo "$_c7_bu" > /sys/devices/system/cpu/cpu7/core_ctl/busy_up_thres 2>/dev/null
+    echo "$_c7_bd" > /sys/devices/system/cpu/cpu7/core_ctl/busy_down_thres 2>/dev/null
+    echo "$_c7_od" > /sys/devices/system/cpu/cpu7/core_ctl/offline_delay_ms 2>/dev/null
   fi
 
-  # 4. WALT cluster migration thresholds (Gold-first efficiency: promote A510->A710 at 58%, reserve Prime X2 for >78% bursts)
-  echo "42 62" > /proc/sys/walt/sched_downmigrate 2>/dev/null
-  echo "58 78" > /proc/sys/walt/sched_upmigrate 2>/dev/null
-  echo 60 > /proc/sys/walt/sched_group_downmigrate 2>/dev/null
-  echo 78 > /proc/sys/walt/sched_group_upmigrate 2>/dev/null
-  echo 30 > /proc/sys/walt/sched_min_task_util_for_boost 2>/dev/null
-  echo 25 > /proc/sys/walt/sched_min_task_util_for_uclamp 2>/dev/null
+  # Write down->up->down so both decreasing (Sleep->Perf) and increasing (Perf->Sleep) transitions never hit -EINVAL
+  echo "$_dmig" > /proc/sys/walt/sched_downmigrate 2>/dev/null
+  echo "$_umig" > /proc/sys/walt/sched_upmigrate 2>/dev/null
+  echo "$_dmig" > /proc/sys/walt/sched_downmigrate 2>/dev/null
+  echo "$_gdmig" > /proc/sys/walt/sched_group_downmigrate 2>/dev/null
+  echo "$_gumig" > /proc/sys/walt/sched_group_upmigrate 2>/dev/null
+  echo "$_gdmig" > /proc/sys/walt/sched_group_downmigrate 2>/dev/null
+  echo "$_mub" > /proc/sys/walt/sched_min_task_util_for_boost 2>/dev/null
+  echo "$_muu" > /proc/sys/walt/sched_min_task_util_for_uclamp 2>/dev/null
   echo 0 > /proc/sys/walt/sched_conservative_pl 2>/dev/null
   echo 1 > /proc/sys/walt/sched_sync_hint_enable 2>/dev/null
 
-  # 5. Kernel UClamp floors (> A510 cap 264/1024 = 25.8%; 0mW sleep drain since UClamp acts only while runnable)
-  echo 256 > /proc/sys/kernel/sched_util_clamp_min_rt_default 2>/dev/null
-  echo 4096 > /dev/cpuctl/display/cpu.shares 2>/dev/null
-  echo 4096 > /dev/cpuctl/systemui/cpu.shares 2>/dev/null
-  echo 40 > /dev/cpuctl/display/cpu.uclamp.min 2>/dev/null
+  echo "$_rt_uc" > /proc/sys/kernel/sched_util_clamp_min_rt_default 2>/dev/null
+  echo "$_d_sh" > /dev/cpuctl/display/cpu.shares 2>/dev/null
+  echo "$_s_sh" > /dev/cpuctl/systemui/cpu.shares 2>/dev/null
+  echo "$_d_uc" > /dev/cpuctl/display/cpu.uclamp.min 2>/dev/null
   echo 1 > /dev/cpuctl/display/cpu.uclamp.latency_sensitive 2>/dev/null
-  echo 45 > /dev/cpuctl/systemui/cpu.uclamp.min 2>/dev/null
+  echo "$_s_uc" > /dev/cpuctl/systemui/cpu.uclamp.min 2>/dev/null
   echo 1 > /dev/cpuctl/systemui/cpu.uclamp.latency_sensitive 2>/dev/null
-  echo 28 > /dev/cpuctl/top-app/cpu.uclamp.min 2>/dev/null
+  echo "$_t_uc" > /dev/cpuctl/top-app/cpu.uclamp.min 2>/dev/null
   echo 1 > /dev/cpuctl/top-app/cpu.uclamp.latency_sensitive 2>/dev/null
-  echo 5 > /dev/cpuctl/foreground/cpu.uclamp.min 2>/dev/null
+  echo "$_f_uc" > /dev/cpuctl/foreground/cpu.uclamp.min 2>/dev/null
   echo 1 > /dev/cpuctl/foreground/cpu.uclamp.latency_sensitive 2>/dev/null
-  echo 35 > /dev/cpuctl/touch/cpu.uclamp.min 2>/dev/null
+  echo "$_tc_uc" > /dev/cpuctl/touch/cpu.uclamp.min 2>/dev/null
   echo 1 > /dev/cpuctl/touch/cpu.uclamp.latency_sensitive 2>/dev/null
 
-  # 6. Adreno 730 GPU: 220MHz idle floor, 439MHz wake-from-nap sweet spot, bus_split=1, fast 64ms nap timer
-  echo "$GPU_MIN_DEF" > "$KGSL_DIR/min_pwrlevel" 2>/dev/null
-  echo "$GPU_DEF_PWR" > "$KGSL_DIR/default_pwrlevel" 2>/dev/null
+  echo "$_g_min" > "$KGSL_DIR/min_pwrlevel" 2>/dev/null
+  echo "$_g_def" > "$KGSL_DIR/default_pwrlevel" 2>/dev/null
   echo 0 > "$KGSL_DIR/max_pwrlevel" 2>/dev/null
-  echo 1 > "$KGSL_DIR/bus_split" 2>/dev/null
-  echo 64 > "$KGSL_DIR/idle_timer" 2>/dev/null
+  echo "$_g_bs" > "$KGSL_DIR/bus_split" 2>/dev/null
+  echo "$_g_idle" > "$KGSL_DIR/idle_timer" 2>/dev/null
   echo 0 > "$KGSL_DIR/throttling" 2>/dev/null
+  echo "$_ddr_f" > "$DDR_BOOST" 2>/dev/null
+  echo "$_l3_f" > "$L3_BOOST" 2>/dev/null
 }
 
-# Lightweight zero-fork SM8475 WALT/core_ctl guard in case third-party scheduler (Scene) overwrites rate_limit/max_freq
+# Lightweight zero-fork SM8475 tier guard in case third-party scheduler (Scene 8) overwrites caps/WALT/GPU
 reassert_sm8475_quick() {
   [ "$SM8475_CUSTOM_SCHED" = "1" ] || return 0
-  read -r _dn < /sys/devices/system/cpu/cpufreq/policy4/walt/down_rate_limit_us 2>/dev/null
-  if [ "$_dn" != "15000" ]; then
-    echo 300000 > /sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq 2>/dev/null
-    echo 10000 > /sys/devices/system/cpu/cpufreq/policy0/walt/down_rate_limit_us 2>/dev/null
-    echo 15000 > /sys/devices/system/cpu/cpufreq/policy4/walt/down_rate_limit_us 2>/dev/null
-    echo 8000 > /sys/devices/system/cpu/cpufreq/policy7/walt/down_rate_limit_us 2>/dev/null
-    echo 1651200 > /sys/devices/system/cpu/cpufreq/policy4/walt/hispeed_freq 2>/dev/null
-    echo 1766400 > /sys/devices/system/cpu/cpufreq/policy7/walt/hispeed_freq 2>/dev/null
-    echo 1324800 > /sys/devices/system/cpu/cpufreq/policy4/walt/rtg_boost_freq 2>/dev/null
-    echo 1401600 > /sys/devices/system/cpu/cpufreq/policy7/walt/rtg_boost_freq 2>/dev/null
+  if is_screen_on; then
+    resolve_perf_tier
+    case "$ACTIVE_TIER" in
+      extreme) _exp_dn=35000; _exp_c7=1; _exp_gm=5 ;;
+      perf)    _exp_dn=30000; _exp_c7=1; _exp_gm=7 ;;
+      *)       _exp_dn=15000; _exp_c7="$CPU7_MIN_DEF"; _exp_gm="$GPU_MIN_DEF" ;;
+    esac
+  else
+    _exp_dn=15000; _exp_c7="$CPU7_MIN_DEF"; _exp_gm="$GPU_MIN_DEF"
   fi
+  read -r _dn < /sys/devices/system/cpu/cpufreq/policy4/walt/down_rate_limit_us 2>/dev/null
   read -r _c4mx < /sys/devices/system/cpu/cpufreq/policy4/scaling_max_freq 2>/dev/null
   read -r _c7mx < /sys/devices/system/cpu/cpufreq/policy7/scaling_max_freq 2>/dev/null
-  [ -n "$_c4mx" ] && [ "$_c4mx" -lt "$CPU4_MAX" ] 2>/dev/null && echo "$CPU4_MAX" > /sys/devices/system/cpu/cpufreq/policy4/scaling_max_freq 2>/dev/null
-  [ -n "$_c7mx" ] && [ "$_c7mx" -lt "$CPU7_MAX" ] 2>/dev/null && echo "$CPU7_MAX" > /sys/devices/system/cpu/cpufreq/policy7/scaling_max_freq 2>/dev/null
-  # If no active boost in last 2s, restore low-power idle core_ctl floors (cpu4=2, cpu7=0) if Scene locked cpu7_on
+  read -r _c7mn < "$CPU7_MIN" 2>/dev/null
+  read -r _gmn < "$KGSL_DIR/min_pwrlevel" 2>/dev/null
+
+  # Check if a transient boost is currently active (within last 2s)
   read -r _up _ < /proc/uptime 2>/dev/null
   _ns="${_up%%.*}"
   read -r _bt < "$BOOSTGENFILE" 2>/dev/null
   _bs="${_bt%%.*}"
-  if [ -z "$_bs" ] || [ $((_ns - _bs)) -ge 2 ] 2>/dev/null; then
-    echo "$CPU4_MIN_DEF" > "$CPU4_MIN" 2>/dev/null
-    echo "$CPU7_MIN_DEF" > "$CPU7_MIN" 2>/dev/null
+  _in_boost=0
+  [ -n "$_bs" ] && [ $((_ns - _bs)) -lt 2 ] 2>/dev/null && _in_boost=1
+
+  if [ "$_dn" != "$_exp_dn" ]; then
+    apply_sm8475_sched
+    return 0
+  fi
+  [ -n "$_c4mx" ] && [ "$_c4mx" -lt "$CPU4_MAX" ] 2>/dev/null && echo "$CPU4_MAX" > /sys/devices/system/cpu/cpufreq/policy4/scaling_max_freq 2>/dev/null
+  [ -n "$_c7mx" ] && [ "$_c7mx" -lt "$CPU7_MAX" ] 2>/dev/null && echo "$CPU7_MAX" > /sys/devices/system/cpu/cpufreq/policy7/scaling_max_freq 2>/dev/null
+  if [ "$_in_boost" = "0" ]; then
+    if [ "$_c7mn" != "$_exp_c7" ] || [ "$_gmn" != "$_exp_gm" ]; then
+      apply_sm8475_sched
+    fi
   fi
 }
 
 restore_transition_boost() {
   sync_ui_cpuset_lane
-  echo "$GPU_MIN_DEF" > "$KGSL_DIR/min_pwrlevel" 2>/dev/null
-  echo "$GPU_DEF_PWR" > "$KGSL_DIR/default_pwrlevel" 2>/dev/null
-  echo 0 > "$DDR_BOOST" 2>/dev/null
-  echo 0 > "$L3_BOOST" 2>/dev/null
-  echo "$CPU4_MIN_DEF" > "$CPU4_MIN" 2>/dev/null
-  echo "$CPU7_MIN_DEF" > "$CPU7_MIN" 2>/dev/null
-  echo 4096 > /dev/cpuctl/display/cpu.shares 2>/dev/null
-  echo 4096 > /dev/cpuctl/systemui/cpu.shares 2>/dev/null
-  echo 40 > /dev/cpuctl/display/cpu.uclamp.min 2>/dev/null
-  echo 45 > /dev/cpuctl/systemui/cpu.uclamp.min 2>/dev/null
-  echo 28 > /dev/cpuctl/top-app/cpu.uclamp.min 2>/dev/null
-  echo 35 > /dev/cpuctl/touch/cpu.uclamp.min 2>/dev/null
   echo 0 > /proc/sys/walt/sched_boost 2>/dev/null
+  if [ -r "$TIDCACHE" ]; then
+    . "$TIDCACHE" 2>/dev/null
+    [ -n "$C_CEPID" ] && [ -d "/proc/$C_CEPID" ] && echo "$C_CEPID" > /dev/cpuctl/foreground/cgroup.procs 2>/dev/null
+  fi
+  if [ "$SM8475_CUSTOM_SCHED" = "1" ]; then
+    apply_sm8475_sched
+  else
+    echo "$GPU_MIN_DEF" > "$KGSL_DIR/min_pwrlevel" 2>/dev/null
+    echo "$GPU_DEF_PWR" > "$KGSL_DIR/default_pwrlevel" 2>/dev/null
+    echo 0 > "$DDR_BOOST" 2>/dev/null
+    echo 0 > "$L3_BOOST" 2>/dev/null
+    echo "$CPU4_MIN_DEF" > "$CPU4_MIN" 2>/dev/null
+    echo "$CPU7_MIN_DEF" > "$CPU7_MIN" 2>/dev/null
+    echo 4096 > /dev/cpuctl/display/cpu.shares 2>/dev/null
+    echo 4096 > /dev/cpuctl/systemui/cpu.shares 2>/dev/null
+    echo 40 > /dev/cpuctl/display/cpu.uclamp.min 2>/dev/null
+    echo 45 > /dev/cpuctl/systemui/cpu.uclamp.min 2>/dev/null
+    echo 28 > /dev/cpuctl/top-app/cpu.uclamp.min 2>/dev/null
+    echo 35 > /dev/cpuctl/touch/cpu.uclamp.min 2>/dev/null
+  fi
 }
 
 cleanup_daemon() {
@@ -392,21 +534,25 @@ cleanup_daemon() {
   [ -n "$PWR_DEV" ] && pkill -f "getevent $PWR_DEV" 2>/dev/null
   restore_transition_boost
   [ -d "$QUIET_CPUSET" ] && echo "0-7" > "$QUIET_CPUSET/cpus" 2>/dev/null
-  [ "$(cat "$PIDFILE" 2>/dev/null)" = "$$" ] && rm -f "$PIDFILE" "$PWRPIDFILE" "$TIDCACHE" "$GENFILE" "$BOOSTGENFILE"
+  [ "$(cat "$PIDFILE" 2>/dev/null)" = "$$" ] && rm -f "$PIDFILE" "$PWRPIDFILE" "$TIDCACHE" "$GENFILE" "$BOOSTGENFILE" "$PERFMODEFILE"
   exit 0
 }
 trap cleanup_daemon TERM INT
 
-# Scan & cache critical Display/SystemUI/Blur/Quiet PIDs & TIDs (NEVER called inline on hot t=0ms path)
+# Scan & cache critical Display/SystemUI/Launcher/ColorfulEngine/Blur/Quiet PIDs & TIDs (NEVER called inline on hot t=0ms path)
 refresh_tid_cache() {
   local sp="$1"
-  local rt_tids="" hwui_tids="" decor_tids="" bg_tids="" pinhole_tids="" quiet_pids=""
-  local sfpid hwcpid blurpid _qp _qpkg
+  local rt_tids="" hwui_tids="" decor_tids="" bg_tids="" pinhole_tids="" quiet_pids="" l_ui_tids=""
+  local sfpid hwcpid blurpid lpid cepid _qp _qpkg
   sfpid=$(pidof surfaceflinger 2>/dev/null)
   sfpid="${sfpid%% *}"
   hwcpid=$(pgrep -f "composer-service" 2>/dev/null | head -n 1)
   blurpid=$(pidof com.oplus.blur 2>/dev/null)
   blurpid="${blurpid%% *}"
+  lpid=$(pidof com.android.launcher 2>/dev/null)
+  lpid="${lpid%% *}"
+  cepid=$(pidof com.heytap.colorfulengine 2>/dev/null)
+  cepid="${cepid%% *}"
   for _qpkg in com.google.android.gms com.google.android.gms.persistent com.oplus.metis com.oplus.athena com.oplus.olc com.oplus.midas com.heytap.accessory com.oplus.pantanal.ums com.oplus.subsys; do
     _qp=$(pidof "$_qpkg" 2>/dev/null)
     [ -n "$_qp" ] && quiet_pids="$quiet_pids $_qp"
@@ -425,16 +571,29 @@ refresh_tid_cache() {
       esac
     done
   fi
+  if [ -n "$lpid" ] && [ -d "/proc/$lpid/task" ]; then
+    for _tf in /proc/"$lpid"/task/*/comm; do
+      [ -r "$_tf" ] || continue
+      read -r _nm < "$_tf" 2>/dev/null
+      _td="${_tf%/comm}"; _td="${_td##*/}"
+      case "$_nm" in
+        RenderThread|hwuiTask0|hwuiTask1) l_ui_tids="$l_ui_tids $_td" ;;
+      esac
+    done
+  fi
   cat > "$TIDCACHE" <<EOF
 C_SFPID=$sfpid
 C_HWCPID=$hwcpid
 C_BLURPID=$blurpid
 C_SYSPID=$sp
+C_LPID=$lpid
+C_CEPID=$cepid
 C_RT_TIDS="$rt_tids"
 C_HWUI_TIDS="$hwui_tids"
 C_DECOR_TIDS="$decor_tids"
 C_PINHOLE_TIDS="$pinhole_tids"
 C_BG_TIDS="$bg_tids"
+C_L_UI_TIDS="$l_ui_tids"
 C_QUIET_PIDS="$quiet_pids"
 EOF
 }
@@ -442,6 +601,10 @@ EOF
 # Zero-fork (<0.4ms) hot-path re-pin using cached PIDs/TIDs (zero pidof/pgrep/awk forks!)
 fast_repin_cached_ui() {
   [ -r "$TIDCACHE" ] && . "$TIDCACHE" 2>/dev/null
+  local ui_cs="$UI_CPUSET/tasks"
+  local q_cs="$QUIET_CPUSET/tasks"
+  [ -w "$ui_cs" ] || ui_cs="/dev/cpuset/top-app/tasks"
+  [ -w "$q_cs" ] || q_cs="/dev/cpuset/system-background/tasks"
   if [ -n "$C_SFPID" ] && [ -d "/proc/$C_SFPID" ]; then
     echo "$C_SFPID" > /dev/cpuset/display/cgroup.procs 2>/dev/null
     echo "$C_SFPID" > /dev/cpuctl/display/cgroup.procs 2>/dev/null
@@ -455,10 +618,6 @@ fast_repin_cached_ui() {
     echo "$C_BLURPID" > /dev/cpuctl/display/cgroup.procs 2>/dev/null
   fi
   if [ -n "$C_SYSPID" ] && [ -d "/proc/$C_SYSPID" ]; then
-    local ui_cs="$UI_CPUSET/tasks"
-    local q_cs="$QUIET_CPUSET/tasks"
-    [ -w "$ui_cs" ] || ui_cs="/dev/cpuset/top-app/tasks"
-    [ -w "$q_cs" ] || q_cs="/dev/cpuset/system-background/tasks"
     echo "$C_SYSPID" > "$ui_cs" 2>/dev/null
     echo "$C_SYSPID" > /dev/cpuctl/systemui/tasks 2>/dev/null
     for _td in $C_RT_TIDS $C_HWUI_TIDS $C_DECOR_TIDS; do
@@ -468,6 +627,16 @@ fast_repin_cached_ui() {
     for _td in $C_PINHOLE_TIDS $C_BG_TIDS; do
       echo "$_td" > "$q_cs" 2>/dev/null
       echo "$_td" > /dev/cpuctl/foreground/tasks 2>/dev/null
+    done
+  fi
+  # Pull Launcher & its RenderThread/hwuiTask0-1 immediately out of cpuset:/restricted onto Gold+Prime (k60_ui) + top-app
+  if [ -n "$C_LPID" ] && [ -d "/proc/$C_LPID" ]; then
+    echo "$C_LPID" > /dev/cpuset/top-app/cgroup.procs 2>/dev/null
+    echo "$C_LPID" > /dev/cpuctl/top-app/cgroup.procs 2>/dev/null
+    echo "$C_LPID" > "$ui_cs" 2>/dev/null
+    for _td in $C_L_UI_TIDS; do
+      echo "$_td" > "$ui_cs" 2>/dev/null
+      echo "$_td" > /dev/cpuctl/top-app/tasks 2>/dev/null
     done
   fi
   if [ -w "$QUIET_CPUSET/cgroup.procs" ] && [ -n "$C_QUIET_PIDS" ]; then
@@ -538,6 +707,26 @@ refresh_sysui_thread_guards() {
     echo "$_td" > "$q_cs" 2>/dev/null
     echo "$_td" > /dev/cpuctl/foreground/tasks 2>/dev/null
   done
+
+  # Elevate Launcher main UI + RenderThread/hwuiTask0-1 priorities & pin into k60_ui (prevents /restricted icon fly-in stutter)
+  if [ -n "$C_LPID" ] && [ -d "/proc/$C_LPID" ]; then
+    echo "$C_LPID" > /dev/cpuset/top-app/cgroup.procs 2>/dev/null
+    echo "$C_LPID" > /dev/cpuctl/top-app/cgroup.procs 2>/dev/null
+    echo "$C_LPID" > "$ui_cs" 2>/dev/null
+    _lp=$(awk '/^prio/{print $3}' "/proc/$C_LPID/sched" 2>/dev/null)
+    if [ -n "$_lp" ] && [ "$_lp" -gt 108 ] 2>/dev/null; then
+      renice -n "$((108 - _lp))" -p "$C_LPID" >/dev/null 2>&1
+    fi
+    for _td in $C_L_UI_TIDS; do
+      [ -d "/proc/$C_LPID/task/$_td" ] || continue
+      echo "$_td" > "$ui_cs" 2>/dev/null
+      echo "$_td" > /dev/cpuctl/top-app/tasks 2>/dev/null
+      _ltp=$(awk '/^prio/{print $3}' "/proc/$C_LPID/task/$_td/sched" 2>/dev/null)
+      if [ -n "$_ltp" ] && [ "$_ltp" -gt 106 ] 2>/dev/null; then
+        renice -n "$((104 - _ltp))" -p "$_td" >/dev/null 2>&1
+      fi
+    done
+  fi
 }
 
 pin_display_cgroups() {
@@ -610,6 +799,13 @@ pin_display_cgroups() {
   if [ -n "$lpid" ]; then
     echo "$lpid" > /dev/cpuset/top-app/cgroup.procs 2>/dev/null
     echo "$lpid" > /dev/cpuctl/top-app/cgroup.procs 2>/dev/null
+    echo "$lpid" > "$ui_cs" 2>/dev/null
+    if [ "$C_LPID" = "$lpid" ]; then
+      for _td in $C_L_UI_TIDS; do
+        echo "$_td" > "$ui_cs" 2>/dev/null
+        echo "$_td" > /dev/cpuctl/top-app/tasks 2>/dev/null
+      done
+    fi
   fi
 
   for _wpkg in com.oplus.wallpapers com.oplus.aod; do
@@ -656,16 +852,33 @@ lift_standby_max_only() {
 }
 
 enter_transition_boost() {
-  # Targeted UClamp+cpuset boost (avoid global walt/sched_boost=1 promoting MediaCodec/ExoPlayer onto Gold+Prime)
+  # Targeted UClamp+cpuset+GPU+Bus burst (avoid global walt/sched_boost=1 promoting MediaCodec/ExoPlayer onto Gold+Prime)
+  resolve_perf_tier
+  if [ "$ACTIVE_TIER" = "perf" ] || [ "$ACTIVE_TIER" = "extreme" ]; then
+    _bg_lvl=1
+    _b_ddr=3196000
+    _b_l3=1708800
+    _b_disp=82
+    _b_sysui=92
+    _b_top=80
+  else
+    _bg_lvl=2
+    _b_ddr=2736000
+    _b_l3=1593600
+    _b_disp=78
+    _b_sysui=90
+    _b_top=65
+  fi
   echo 8192 > /dev/cpuctl/display/cpu.shares 2>/dev/null
   echo 8192 > /dev/cpuctl/systemui/cpu.shares 2>/dev/null
-  echo 75 > /dev/cpuctl/display/cpu.uclamp.min 2>/dev/null
-  echo 90 > /dev/cpuctl/systemui/cpu.uclamp.min 2>/dev/null
-  echo 50 > /dev/cpuctl/top-app/cpu.uclamp.min 2>/dev/null
-  echo 3 > "$KGSL_DIR/default_pwrlevel" 2>/dev/null
-  echo 3 > "$KGSL_DIR/min_pwrlevel" 2>/dev/null
-  echo 2736000 > "$DDR_BOOST" 2>/dev/null
-  echo 1593600 > "$L3_BOOST" 2>/dev/null
+  echo "$_b_disp" > /dev/cpuctl/display/cpu.uclamp.min 2>/dev/null
+  echo "$_b_sysui" > /dev/cpuctl/systemui/cpu.uclamp.min 2>/dev/null
+  echo "$_b_top" > /dev/cpuctl/top-app/cpu.uclamp.min 2>/dev/null
+  echo 0 > "$KGSL_DIR/bus_split" 2>/dev/null
+  echo "$_bg_lvl" > "$KGSL_DIR/default_pwrlevel" 2>/dev/null
+  echo "$_bg_lvl" > "$KGSL_DIR/min_pwrlevel" 2>/dev/null
+  echo "$_b_ddr" > "$DDR_BOOST" 2>/dev/null
+  echo "$_b_l3" > "$L3_BOOST" 2>/dev/null
   lift_standby_cpu_caps
   if [ "$(cat /sys/devices/system/cpu/cpu4/online 2>/dev/null)" = "1" ]; then
     [ -d "$UI_CPUSET" ] && echo "4-7" > "$UI_CPUSET/cpus" 2>/dev/null
@@ -673,6 +886,11 @@ enter_transition_boost() {
     [ -d "$QUIET_CPUSET" ] && echo "0-3" > "$QUIET_CPUSET/cpus" 2>/dev/null
   fi
   fast_repin_cached_ui
+  # Temporarily lift ColorfulEngine out of /restricted+/foreground during unlock/AOD video transition (restored in restore_transition_boost)
+  if [ -n "$C_CEPID" ] && [ -d "/proc/$C_CEPID" ]; then
+    echo "$C_CEPID" > /dev/cpuset/top-app/cgroup.procs 2>/dev/null
+    echo "$C_CEPID" > /dev/cpuctl/top-app/cgroup.procs 2>/dev/null
+  fi
 }
 
 guard_no_onehz_drift() {
@@ -682,7 +900,7 @@ guard_no_onehz_drift() {
   fi
 }
 
-# Brief transient boost strictly during Panoramic AOD sleep (~1.28s) or power-key/wake (~1.28s)
+# Brief transient boost strictly during Panoramic AOD / Music Lockscreen sleep (~1.48s) or power-key/wake (~1.48s)
 pulse_aod_boost() {
   local phase="$1"
   load_cfg
@@ -704,13 +922,13 @@ pulse_aod_boost() {
     else
       exit 0
     fi
-    sleep 0.50
+    sleep 0.60
     if [ "$(cat "$BOOSTGENFILE" 2>/dev/null)" = "$mytok" ]; then
       fast_repin_cached_ui
     else
       exit 0
     fi
-    sleep 0.50
+    sleep 0.60
     if [ "$(cat "$BOOSTGENFILE" 2>/dev/null)" = "$mytok" ]; then
       restore_transition_boost
       fast_repin_cached_ui
@@ -719,6 +937,7 @@ pulse_aod_boost() {
     fi
     sleep 2.20
     if [ "$(cat "$BOOSTGENFILE" 2>/dev/null)" = "$mytok" ]; then
+      refresh_perf_mode_cache
       sync_ui_cpuset_lane
       is_screen_on && { lift_standby_max_only; reassert_sm8475_quick; }
       pin_display_cgroups 1
@@ -726,11 +945,11 @@ pulse_aod_boost() {
   ) &
 }
 
-# Zero-fork (<0.5ms) 1.80s Post-Unlock Shield:
-# - Quarantines GMS ACTION_USER_PRESENT storm (highpool/lowpool) & Athena/Metis onto Little cores 0-3
-# - Keeps GPU 765MHz + DDR 2736MHz + L3 1593MHz + Prime X2 + 3x Gold ready for ColorfulEngine 2K unlock video
-#   AND immediate Control Center / Notification Center pull-down right after unlock!
-# - Zero pgrep/awk forks during the 0..3.5s active window (deferred cache refresh only at t+4.5s when idle).
+# Zero-fork (<0.5ms) 2.40s Post-Unlock & Launcher Icon Fly-In Shield:
+# - Instantly pulls Launcher (UI/RT/hwui) & ColorfulEngine out of /restricted onto Gold+Prime (k60_ui=4-7) + top-app (uclamp 80%/65%)
+# - Quarantines GMS ACTION_USER_PRESENT storm & Athena/Metis onto Little cores 0-3
+# - Covers 100% of 1.09s Launcher icon fly-in + immediate Control/Notification Center pull-down
+# - Zero pgrep/awk forks during the 0..4.5s active window (deferred cache refresh & silent Dev-Mode self-heal at t+4.5s).
 pulse_unlock_boost() {
   [ "$TRANSITION_BOOST" = "1" ] || return 0
   read -r _up _ < /proc/uptime 2>/dev/null
@@ -740,7 +959,7 @@ pulse_unlock_boost() {
   enter_transition_boost
 
   (
-    sleep 0.25
+    sleep 0.20
     read -r _cur_tok < "$BOOSTGENFILE" 2>/dev/null
     if [ "$_cur_tok" = "$mytok" ]; then
       fast_repin_cached_ui
@@ -754,7 +973,7 @@ pulse_unlock_boost() {
     else
       exit 0
     fi
-    sleep 0.95
+    sleep 1.60
     read -r _cur_tok < "$BOOSTGENFILE" 2>/dev/null
     if [ "$_cur_tok" = "$mytok" ]; then
       restore_transition_boost
@@ -762,18 +981,26 @@ pulse_unlock_boost() {
     else
       exit 0
     fi
-    sleep 2.70
+    sleep 2.10
     read -r _cur_tok < "$BOOSTGENFILE" 2>/dev/null
     if [ "$_cur_tok" = "$mytok" ]; then
       sync_ui_cpuset_lane
       is_screen_on && { lift_standby_max_only; reassert_sm8475_quick; }
       pin_display_cgroups 1
+      # Silent USB/ADB self-heal (only forces dev/adb if KEEP_USB_ADB=1; otherwise only guards active USB debugging)
+      if [ "$KEEP_USB_ADB" = "1" ]; then
+        if [ "$(getprop persist.vendor.usb.config 2>/dev/null)" != "adb" ] || [ "$(settings get global development_settings_enabled 2>/dev/null)" != "1" ] || [ "$(settings get global adb_enabled 2>/dev/null)" != "1" ]; then
+          guard_adb_whitelist
+        fi
+      elif [ "$(settings get global adb_enabled 2>/dev/null)" = "1" ] && [ "$(getprop persist.vendor.usb.config 2>/dev/null)" != "adb" ]; then
+        guard_adb_whitelist
+      fi
     fi
   ) &
 }
 
-# Zero-fork (<0.5ms) 1.25s Notification/Control Center shade boost at t=0ms (panel_open / [757,127,758,1] / Focus request)
-# Never suppressed by recent wake/unlock so immediate post-unlock pull-down ALWAYS gets full GPU+DDR+Prime+k60_quiet=0-3!
+# Zero-fork (<0.5ms) 1.25s Notification/Control Center shade boost at t=0ms (panel_open / [757,127,758,1] / [757,127,758,2] / Focus request)
+# Preserves active <2s unlock shield so keyguard-dismiss [757,127,758,2] never downgrades Launcher icon fly-in uclamp!
 pulse_shade_boost() {
   [ "$TRANSITION_BOOST" = "1" ] || return 0
   is_screen_on || return 0
@@ -781,6 +1008,14 @@ pulse_shade_boost() {
   _now_cs="${_up%.*}${_up#*.}"
   read -r _prev_tok < "$BOOSTGENFILE" 2>/dev/null
   case "$_prev_tok" in
+    *_unlock_*)
+      _prev_up="${_prev_tok%%_unlock_*}"
+      _prev_cs="${_prev_up%.*}${_prev_up#*.}"
+      if [ -n "$_now_cs" ] && [ -n "$_prev_cs" ] && [ $((_now_cs - _prev_cs)) -lt 200 ] 2>/dev/null; then
+        fast_repin_cached_ui
+        return 0
+      fi
+      ;;
     *_shade_*)
       _prev_up="${_prev_tok%%_shade_*}"
       _prev_cs="${_prev_up%.*}${_prev_up#*.}"
@@ -793,19 +1028,26 @@ pulse_shade_boost() {
   local mytok="${_up}_shade_$$_${RANDOM:-0}"
   echo "$mytok" > "$BOOSTGENFILE"
 
+  resolve_perf_tier
+  if [ "$ACTIVE_TIER" = "perf" ] || [ "$ACTIVE_TIER" = "extreme" ]; then
+    _sg_lvl=1; _s_ddr=3196000; _s_l3=1708800; _s_disp=82; _s_sysui=92; _s_top=60
+  else
+    _sg_lvl=3; _s_ddr=2736000; _s_l3=1593600; _s_disp=75; _s_sysui=90; _s_top=45
+  fi
   echo "4-7" > "$UI_CPUSET/cpus" 2>/dev/null
   echo "4-6" > /dev/cpuset/display/cpus 2>/dev/null
   [ -d "$QUIET_CPUSET" ] && echo "0-3" > "$QUIET_CPUSET/cpus" 2>/dev/null
   fast_repin_cached_ui
   echo 8192 > /dev/cpuctl/display/cpu.shares 2>/dev/null
   echo 8192 > /dev/cpuctl/systemui/cpu.shares 2>/dev/null
-  echo 75 > /dev/cpuctl/display/cpu.uclamp.min 2>/dev/null
-  echo 90 > /dev/cpuctl/systemui/cpu.uclamp.min 2>/dev/null
-  echo 45 > /dev/cpuctl/top-app/cpu.uclamp.min 2>/dev/null
-  echo 3 > "$KGSL_DIR/default_pwrlevel" 2>/dev/null
-  echo 3 > "$KGSL_DIR/min_pwrlevel" 2>/dev/null
-  echo 2736000 > "$DDR_BOOST" 2>/dev/null
-  echo 1593600 > "$L3_BOOST" 2>/dev/null
+  echo "$_s_disp" > /dev/cpuctl/display/cpu.uclamp.min 2>/dev/null
+  echo "$_s_sysui" > /dev/cpuctl/systemui/cpu.uclamp.min 2>/dev/null
+  echo "$_s_top" > /dev/cpuctl/top-app/cpu.uclamp.min 2>/dev/null
+  echo 0 > "$KGSL_DIR/bus_split" 2>/dev/null
+  echo "$_sg_lvl" > "$KGSL_DIR/default_pwrlevel" 2>/dev/null
+  echo "$_sg_lvl" > "$KGSL_DIR/min_pwrlevel" 2>/dev/null
+  echo "$_s_ddr" > "$DDR_BOOST" 2>/dev/null
+  echo "$_s_l3" > "$L3_BOOST" 2>/dev/null
   echo 1 > "$CPU7_MIN" 2>/dev/null
   echo 3 > "$CPU4_MIN" 2>/dev/null
 
@@ -826,7 +1068,7 @@ pulse_shade_boost() {
   ) &
 }
 
-# Zero-fork (<0.4ms) 0.65s App-Launch Burst on wm_task_created: instant cold/warm app open, 0 idle drain!
+# Zero-fork (<0.4ms) 0.70s App-Launch Burst on wm_task_created: instant cold/warm app open, 0 idle drain!
 pulse_launch_boost() {
   [ "$APP_LAUNCH_BOOST" = "1" ] || return 0
   is_screen_on || return 0
@@ -844,16 +1086,21 @@ pulse_launch_boost() {
   local mytok="${_up}_launch_$$_${RANDOM:-0}"
   echo "$mytok" > "$BOOSTGENFILE"
 
-  # Wake Prime X2 + 3x Gold + DDR 2736MHz + L3 1593MHz + top-app UClamp 75 for 650ms app launch burst
+  resolve_perf_tier
+  if [ "$ACTIVE_TIER" = "perf" ] || [ "$ACTIVE_TIER" = "extreme" ]; then
+    _lg_lvl=2; _l_ddr=3196000; _l_l3=1708800; _l_top=85
+  else
+    _lg_lvl=6; _l_ddr=2736000; _l_l3=1593600; _l_top=75
+  fi
   echo 1 > "$CPU7_MIN" 2>/dev/null
   echo 3 > "$CPU4_MIN" 2>/dev/null
-  echo 75 > /dev/cpuctl/top-app/cpu.uclamp.min 2>/dev/null
-  echo 6 > "$KGSL_DIR/min_pwrlevel" 2>/dev/null
-  echo 2736000 > "$DDR_BOOST" 2>/dev/null
-  echo 1593600 > "$L3_BOOST" 2>/dev/null
+  echo "$_l_top" > /dev/cpuctl/top-app/cpu.uclamp.min 2>/dev/null
+  echo "$_lg_lvl" > "$KGSL_DIR/min_pwrlevel" 2>/dev/null
+  echo "$_l_ddr" > "$DDR_BOOST" 2>/dev/null
+  echo "$_l_l3" > "$L3_BOOST" 2>/dev/null
 
   (
-    sleep 0.65
+    sleep 0.70
     read -r _cur_tok < "$BOOSTGENFILE" 2>/dev/null
     if [ "$_cur_tok" = "$mytok" ]; then
       restore_transition_boost
@@ -864,12 +1111,14 @@ pulse_launch_boost() {
 apply_runtime_guards() {
   load_cfg
   guard_adb_whitelist
+  guard_ashlooper_timeout
   apply_thermal_unlock
   apply_system_health_tuning
 
   # Sync user config with K60ColorOSFix Xposed hooks
   setprop persist.k60.aod.doze_level "$AOD_DOZE_LEVEL"
   setprop persist.k60.aod.lock_120hz "$LOCK_120HZ"
+  setprop persist.k60.audio.crisp_notif_duck "$CRISP_NOTIF_DUCK"
   setprop vendor.tk.aod_doze 2
   settings put secure Setting_AodEnable 1
   settings put secure Setting_AodSwitchEnable 1
@@ -887,6 +1136,7 @@ apply_runtime_guards() {
     service call SurfaceFlinger 1035 i32 -1 >/dev/null 2>&1
   fi
 
+  refresh_perf_mode_cache
   apply_sm8475_sched
   pin_display_cgroups 1
   sync_ui_cpuset_lane
@@ -895,19 +1145,33 @@ apply_runtime_guards() {
 
 apply_runtime_guards
 
-# Re-assert once more ~40s after start (after Scene / Athena finish boot init)
+# Re-assert at boot+12s (ready BEFORE first post-reboot unlock!), boot+40s (after Scene/Athena), and boot+80s (after AshLooper)
 (
-  sleep 40
+  sleep 12
   [ -f "$MODDIR/disable" ] && exit 0
   load_cfg
   guard_adb_whitelist
+  pin_display_cgroups 1
+  sync_ui_cpuset_lane
+  fast_repin_cached_ui
+  sleep 28
+  [ -f "$MODDIR/disable" ] && exit 0
+  load_cfg
+  guard_adb_whitelist
+  guard_ashlooper_timeout
   apply_thermal_unlock
   apply_system_health_tuning
+  refresh_perf_mode_cache
   apply_sm8475_sched
   pin_display_cgroups 1
   sync_ui_cpuset_lane
   fast_repin_cached_ui
   guard_no_onehz_drift
+  sleep 40
+  [ -f "$MODDIR/disable" ] && exit 0
+  load_cfg
+  guard_adb_whitelist
+  guard_ashlooper_timeout
 ) &
 
 # Hardware Power-Key (pmic_pwrkey) 0%-idle-CPU listener: triggers boost at t=0ms (150-250ms BEFORE screen_toggled)
@@ -939,6 +1203,9 @@ while [ ! -f "$MODDIR/disable" ] && [ ! -f "$MODDIR/remove" ]; do
         pulse_unlock_boost
         ;;
       *"sysui_multi_action:"*"panel_open"*|*"sysui_multi_action: [757,127,758,1]"*)
+        is_screen_on && pulse_shade_boost
+        ;;
+      *"sysui_multi_action: [757,127,758,2]"*)
         is_screen_on && pulse_shade_boost
         ;;
       *"sysui_multi_action: [757,127,758,2]"*)
@@ -977,6 +1244,7 @@ while [ ! -f "$MODDIR/disable" ] && [ ! -f "$MODDIR/remove" ]; do
               }
               sleep 1.00
               is_screen_on && {
+                refresh_perf_mode_cache
                 sync_ui_cpuset_lane
                 fast_repin_cached_ui
                 reassert_sm8475_quick
